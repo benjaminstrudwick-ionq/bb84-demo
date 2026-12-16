@@ -166,6 +166,21 @@ input[type=text]{width:100%}
 .l3d.photon.eve{border-color:var(--eve);border-style:dashed}
 .bP{color:var(--basisP)} .bX{color:var(--basisX)} .b0{color:var(--bit0)} .b1{color:var(--bit1)}
 
+.p2only{display:none !important} body.p2-on .p2only{display:flex !important} body.p2-on .p1only{display:none !important}
+label.ctl.tap{color:var(--eve);font-weight:600} label.ctl.tap b{font-family:var(--mono);min-width:38px;text-align:right} label.ctl.tap input[type=range]{accent-color:var(--eve)}
+.tbl td.skip{color:var(--faint);font-weight:400}
+.key .meta .warn{color:var(--warn);font-weight:700}
+#banner small{font-weight:500;opacity:.85}
+/* QBER sample in the key rows: gold = revealed publicly, then removed */
+.keyrow .bits span.smp{border-color:var(--basisX);box-shadow:0 0 0 2px var(--basisX) inset;transform:translateY(-4px)}
+.keyrow .bits span.gone{width:0;min-width:0;opacity:0;border-width:0;margin-left:-3px;transform:scale(.2);transition:width .6s,opacity .5s,transform .6s,margin .6s,border-width .6s}
+/* Lab panel docked on the right (4b-lab.html): the 3D view and its overlay give up that width */
+body.lab-open #ui{right:var(--labw,540px)}
+body.lab-open #side{display:none}
+body.lab-open #hint{display:none}
+body.lab-open #tables{transform:translateX(-50%) scale(.82);transform-origin:top center;left:calc(50% + 60px)}
+body.lab-open #narr{left:calc(354px + (100% - 354px)/2);min-width:0;max-width:calc(100% - 380px);border-radius:18px}
+
 #nogl{position:fixed;inset:0;display:none;place-items:center;background:var(--bg);color:var(--text);text-align:center;padding:40px;font-size:16px}
 
 @media (max-width:1100px){
@@ -187,7 +202,7 @@ input[type=text]{width:100%}
 <div id="ui">
   <div id="hdr">
     <div id="logo">IonQ</div>
-    <div><h1>BB84 in 3D</h1><p>Photon by photon · one shot every <span id="hdrPeriod">2.0</span> s</p></div>
+    <div><h1>BB84 in 3D</h1><p><span id="hdrPart">Part 1 · intercept-resend Eve</span> · one photon every <span id="hdrPeriod">2.0</span> s</p></div>
   </div>
   <div id="hint">drag to orbit · scroll to zoom · right-drag to pan</div>
 
@@ -236,8 +251,21 @@ input[type=text]{width:100%}
       <div class="row">
         <button class="btn primary" id="btnRun">Pause</button>
         <button class="btn" id="btnReset">Reset</button>
-        <button class="btn eve" id="btnEve" title="Toggle the eavesdropper (E). Applies from the next photon.">Eve: off</button>
+        <button class="btn eve p1only" id="btnEve" title="Toggle the eavesdropper (E). Applies from the next photon.">Eve: off</button>
         <label class="ctl" title="Seconds between photons"><span id="spdLbl">2.0 s</span><input type="range" id="speed" min="0.8" max="8" step="0.1" value="2"></label>
+      </div>
+      <div class="row p2only" style="margin-top:8px">
+        <label class="ctl tap" title="Fraction of the photons Eve's coupler diverts to her. She measures those in a random basis and re-sends them; the rest pass untouched.">Eve taps <b id="tapLbl">30 %</b><input type="range" id="tapF" min="0" max="100" step="5" value="30"> of the photons</label>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <span style="font-size:12px;color:var(--muted)">Bulk run</span>
+        <button class="btn sm" data-bulk="100" title="Run 100 photons at once, without animation">100</button>
+        <button class="btn sm" data-bulk="1000" title="Run 1000 photons at once, without animation">1 000</button>
+        <button class="btn sm" data-bulk="10000" title="Run 10 000 photons at once, without animation">10 000</button>
+        <button class="btn sm" id="labToggle" title="Open or close the Lab panel: bulk runs, QBER estimation, information">Lab ▸</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <label class="ctl" title="Share of the sifted key that Alice and Bob reveal and throw away to estimate the QBER (20-photon round)">QBER sample <span id="smpLbl">50 %</span><input type="range" id="smpF" min="10" max="90" step="10" value="50"></label>
       </div>
       <div class="row" style="margin-top:8px">
         <span style="font-size:12px;color:var(--muted)">Camera</span>
@@ -280,6 +308,310 @@ input[type=text]{width:100%}
 </script>
 <script>
 /* =====================================================================
+   BB84 engine — protocol maths shared by every part (window.BB84_ENGINE).
+   No DOM, no three.js: the animated single-photon mode and the fast bulk
+   mode both call the same step functions, so there is one implementation.
+   Sections: constants · random · single-photon steps · bulk run + summary ·
+             theory · QBER sampling · Cascade · key length · Toeplitz · link
+   Sources for every formula: see the table in README.md.
+   ===================================================================== */
+(() => {
+'use strict';
+const DEG = Math.PI / 180;
+/* Polarisation angle of each BB84 state, ANG[basis][bit].  basis 0 = + (V = 0 at 90°, H = 1 at 0°),
+   basis 1 = × (D = 0 at 45°, A = 1 at 135°).  An analyser is described by the angle of its "bit 0" axis. */
+const ANG = [[90, 0], [45, 135]];
+const THRESHOLD = 0.11;          // abort threshold on the estimated QBER: 1 − 2h(Q) = 0 (Shor & Preskill 2000)
+const EPS_DEMO = 1e-3;           // security parameter used for the small fixed margin of the large-block key length
+const h2 = q => (q <= 0 || q >= 1) ? 0 : -q * Math.log2(q) - (1 - q) * Math.log2(1 - q);
+
+/* ---------- random ---------- */
+/** Seeded generator (mulberry32).  f() ∈ [0,1), bit() ∈ {0,1}, int(n) ∈ [0,n). */
+function rng(seed) {
+  let s = (seed >>> 0) || 1;
+  const f = () => { s = (s + 0x6D2B79F5) >>> 0; let t = s; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  return { f, bit: () => f() < .5 ? 0 : 1, int: n => Math.floor(f() * n) };
+}
+/** Wrap any bit source (CSPRNG, QRNG pool, custom function) so the engine can use it. */
+function rngFrom(bitFn) {
+  const f = () => { let x = 0; for (let i = 0; i < 24; i++) x = x * 2 + (bitFn() & 1); return x / 16777216; };
+  return { f, bit: () => bitFn() & 1, int: n => Math.floor(f() * n) };
+}
+const randomSeed = () => (crypto.getRandomValues(new Uint32Array(1))[0] >>> 0) || 1;
+
+/* ---------- single-photon steps (used by the animation AND by run()) ---------- */
+/** Probability that a photon polarised at `state`° leaves an analyser on its bit-0 port (axis at `axis0`°): Malus' law. */
+const p0 = (state, axis0) => { const c = Math.cos((state - axis0) * DEG); return c * c; };
+/** One measurement.  Exactly-certain and exactly-50/50 cases consume no float (a certain result needs no randomness, a coin flip needs one bit). */
+function measure(r, state, axis0) {
+  const p = p0(state, axis0);
+  if (p > 1 - 1e-9) return 0;
+  if (p < 1e-9) return 1;
+  if (Math.abs(p - .5) < 1e-9) return r.bit();
+  return r.f() < p ? 0 : 1;
+}
+const prepare = r => { const basis = r.bit(), bit = r.bit(); return { basis, bit, angle: ANG[basis][bit] }; };
+/** Does Eve take this photon?  attack = {kind:'none'} | {kind:'ir', f} | {kind:'angle', f, theta}  (f = tapped fraction, default 1). */
+function tapped(r, attack) {
+  if (!attack || attack.kind === 'none') return false;
+  const f = attack.f === undefined ? 1 : attack.f;
+  return f >= 1 ? true : f <= 0 ? false : r.f() < f;
+}
+/** Eve's analyser for one photon: a random BB84 basis ('ir'), or the fixed basis rotated by theta° from + towards × ('angle';
+    theta = 22.5 is the Breidbart basis: with V, D = 0 and H, A = 1 its bit-0 axis sits at 67.5°, half-way between V and D). */
+function eveBasis(r, attack, forced) {
+  if (attack.kind === 'angle') return { basis: 2, axis0: 90 - attack.theta };
+  const basis = forced === undefined || forced === null ? r.bit() : forced;
+  return { basis, axis0: ANG[basis][0] };
+}
+/** Eve measures and re-sends a fresh photon polarised along the axis she found. */
+function eveMeasure(r, angle, eb) { const bit = measure(r, angle, eb.axis0); return { bit, angle: eb.axis0 + (bit ? 90 : 0) }; }
+const bobBasis = r => r.bit();
+const bobMeasure = (r, angle, basis) => measure(r, angle, ANG[basis][0]);
+
+/* ---------- bulk run ---------- */
+function newRec(N, attack) {
+  const u = () => new Uint8Array(N);
+  return { N, attack: Object.assign({ kind: 'none', f: 1 }, attack || {}), aB: u(), aV: u(), tap: u(), eB: u(), eV: u(), bB: u(), bV: u() };
+}
+function simulate(rec, r, from, to) {
+  const at = rec.attack;
+  for (let i = from; i < to; i++) {
+    const a = prepare(r); let angle = a.angle;
+    rec.aB[i] = a.basis; rec.aV[i] = a.bit;
+    if (tapped(r, at)) {
+      const eb = eveBasis(r, at), e = eveMeasure(r, angle, eb);
+      rec.tap[i] = 1; rec.eB[i] = eb.basis; rec.eV[i] = e.bit; angle = e.angle;
+    }
+    const bb = bobBasis(r); rec.bB[i] = bb; rec.bV[i] = bobMeasure(r, angle, bb);
+  }
+}
+/** N photons, no animation, no DOM.  Synchronous: 1000 photons take well under a millisecond. */
+function run(N, attack, seed) {
+  const rec = newRec(N, attack); rec.seed = seed === undefined ? randomSeed() : seed;
+  simulate(rec, rng(rec.seed), 0, N); return rec;
+}
+/** Same result as run(), computed in slices so that very large N never freezes the page. */
+function runAsync(N, attack, seed, onProgress, slice = 50000) {
+  const rec = newRec(N, attack); rec.seed = seed === undefined ? randomSeed() : seed;
+  const r = rng(rec.seed);
+  return new Promise(res => {
+    let i = 0;
+    (function step() {
+      const to = Math.min(N, i + slice); simulate(rec, r, i, to); i = to;
+      if (onProgress) onProgress(i / N);
+      if (i < N) setTimeout(step, 0); else res(rec);
+    })();
+  });
+}
+/** Sifting and everything measurable about a run.  Eve's information is counted from the run itself:
+    'ir'    → share of sifted bits she measured in Alice's basis (those she knows for certain once bases are announced);
+    'angle' → Σ over Alice's basis of (share tapped) · [1 − h(her error rate in that basis)]. */
+function summarize(rec) {
+  const N = rec.N, kind = rec.attack.kind; let n = 0;
+  for (let i = 0; i < N; i++) if (rec.aB[i] === rec.bB[i]) n++;
+  const keyA = new Uint8Array(n), keyB = new Uint8Array(n);
+  const nB = [0, 0], errB = [0, 0], tapB = [0, 0], eveErrB = [0, 0];
+  let k = 0, errors = 0, tapS = 0, eveRight = 0, eveOK = 0, tapAll = 0;
+  for (let i = 0; i < N; i++) {
+    if (rec.tap[i]) tapAll++;
+    if (rec.aB[i] !== rec.bB[i]) continue;
+    const b = rec.aB[i]; keyA[k] = rec.aV[i]; keyB[k] = rec.bV[i]; k++; nB[b]++;
+    if (rec.aV[i] !== rec.bV[i]) { errors++; errB[b]++; }
+    if (rec.tap[i]) {
+      tapS++; tapB[b]++;
+      if (rec.eV[i] === rec.aV[i]) eveOK++; else eveErrB[b]++;
+      if (kind === 'ir' && rec.eB[i] === b) eveRight++;
+    }
+  }
+  let IAE = 0;
+  if (n) {
+    if (kind === 'ir') IAE = eveRight / n;
+    else if (kind === 'angle') for (const b of [0, 1]) if (tapB[b]) IAE += tapB[b] / n * (1 - h2(eveErrB[b] / tapB[b]));
+  }
+  const qber = n ? errors / n : 0;
+  return { N, n, errors, qber, keyA, keyB, tapAll, tapS, eveRight, IAE, IAB: 1 - h2(qber),
+    eveGuess: tapS ? eveOK / tapS : 0, qB: [nB[0] ? errB[0] / nB[0] : 0, nB[1] ? errB[1] / nB[1] : 0], nB };
+}
+
+/* ---------- theory ---------- */
+/** Expected values for an attack (per sifted bit). */
+function theory(attack) {
+  const a = Object.assign({ kind: 'none', f: 1 }, attack || {}), f = a.kind === 'none' ? 0 : Math.max(0, Math.min(1, a.f));
+  if (a.kind === 'angle') {
+    const t = a.theta * DEG, s1 = Math.sin(t) ** 2, s2 = Math.sin(45 * DEG - t) ** 2;       // Eve's error probability on + and on × states
+    return { qber: f / 4, qB: [f * Math.sin(2 * t) ** 2 / 2, f * Math.cos(2 * t) ** 2 / 2],
+      IAE: f * ((1 - h2(s1)) + (1 - h2(s2))) / 2, eveGuess: 1 - (s1 + s2) / 2, IAB: 1 - h2(f / 4) };
+  }
+  return { qber: f / 4, qB: [f / 4, f / 4], IAE: f / 2, eveGuess: .75, IAB: 1 - h2(f / 4) };
+}
+const info = {
+  IAB: Q => 1 - h2(Q),                                          // Alice–Bob over a binary symmetric channel
+  IAE_ir: Q => Math.min(1, 2 * Q),                              // intercept-resend on a fraction f = 4Q: f/2
+  IAE_opt: Q => 1 - h2(.5 + Math.sqrt(Math.max(0, Q * (1 - Q)))), // optimal individual attack (Fuchs et al. 1997)
+  IE_bound: Q => h2(Q),                                         // what must be assumed against a general attack (Shor–Preskill rate 1 − 2h)
+};
+/** Root of fn on [lo, hi] by bisection (fn changes sign once). */
+function root(fn, lo, hi) {
+  let a = fn(lo);
+  for (let i = 0; i < 60; i++) { const m = (lo + hi) / 2, v = fn(m); if ((v > 0) === (a > 0)) { lo = m; a = v; } else hi = m; }
+  return (lo + hi) / 2;
+}
+const crossings = {
+  ir: root(Q => info.IAB(Q) - info.IAE_ir(Q), .01, .25),        // ≈ 17.1 %
+  individual: (1 - Math.SQRT1_2) / 2,                           // ≈ 14.6 %  (Csiszár–Körner condition for the optimal individual attack)
+  general: root(Q => 1 - 2 * h2(Q), .01, .25),                  // ≈ 11.0 %  (Shor–Preskill)
+};
+
+/* ---------- QBER estimation from a random sample ---------- */
+/** Wilson score interval for e errors in k trials. */
+function wilson(e, k, z = 1.96) {
+  if (!k) return [0, 1];
+  const p = e / k, d = 1 + z * z / k, c = (p + z * z / (2 * k)) / d, w = z * Math.sqrt(p * (1 - p) / k + z * z / (4 * k * k)) / d;
+  return [e === 0 ? 0 : Math.max(0, c - w), e === k ? 1 : Math.min(1, c + w)];
+}
+/** Alice and Bob publicly compare a random fraction of the sifted key and throw those bits away.
+    opts.mustCatch: if the sample holds no error although the key does, swap one error in (20-photon Eve demo only). */
+function sampleQBER(keyA, keyB, frac, r, opts) {
+  const n = keyA.length, k = n ? Math.max(1, Math.min(n, Math.round(frac * n))) : 0;
+  const perm = Array.from({ length: n }, (_, i) => i);
+  for (let i = 0; i < k; i++) { const j = i + r.int(n - i); const t = perm[i]; perm[i] = perm[j]; perm[j] = t; }
+  const picked = new Uint8Array(n); for (let i = 0; i < k; i++) picked[perm[i]] = 1;
+  if (opts && opts.mustCatch && k) {
+    let has = false, errAt = -1, okAt = -1;
+    for (let i = 0; i < n; i++) { const bad = keyA[i] !== keyB[i]; if (picked[i]) { if (bad) has = true; else okAt = i; } else if (bad && errAt < 0) errAt = i; }
+    if (!has && errAt >= 0 && okAt >= 0) { picked[okAt] = 0; picked[errAt] = 1; }
+  }
+  const idx = [], rest = []; let e = 0;
+  for (let i = 0; i < n; i++) { if (picked[i]) { idx.push(i); if (keyA[i] !== keyB[i]) e++; } else rest.push(i); }
+  const remA = Uint8Array.from(rest, i => keyA[i]), remB = Uint8Array.from(rest, i => keyB[i]);
+  const qHat = k ? e / k : 0, ci = wilson(e, k);
+  return { n, k, e, qHat, ci, idx, rest, remA, remB,
+    verdict: qHat >= THRESHOLD ? 'abort' : 'proceed', inconclusive: ci[0] < THRESHOLD && ci[1] >= THRESHOLD };
+}
+
+/* ---------- Cascade (Brassard & Salvail 1993) ---------- */
+/** Reconciles Bob's key with Alice's by public parity exchange.  Nothing is discarded: every announced parity is one bit
+    leaked to Eve, to be removed later by privacy amplification.
+    Pass 1 uses blocks of k1 ≈ 0.73/Q, each later pass doubles the block size on a freshly shuffled key.  A block whose
+    parities differ is bisected (one parity per halving) until the wrong bit is found.  Each correction flips the error
+    parity of every earlier block that contains that bit; such blocks are bisected in turn, smallest first (the "cascade").
+    opts: { q (estimated QBER), passes = 4, seed, record = true }.  Returns the corrected key, the leak and an event list. */
+function cascade(A, B, opts) {
+  const o = Object.assign({ q: .05, passes: 4, seed: 1, record: true }, opts || {});
+  const n = A.length, w = Uint8Array.from(B), r = rng(o.seed), ev = [], rec = o.record;
+  const k1 = Math.max(2, Math.min(Math.ceil(n / 2) || 2, o.q > 0 ? Math.ceil(0.73 / o.q) : n));
+  let errors0 = 0; for (let i = 0; i < n; i++) if (A[i] !== B[i]) errors0++;
+  const P = [];                      // per pass: { k, perm, nb, blockOf, checked, odd }
+  const perPass = [];
+  let leak = 0, fixed = 0;
+  const range = (p, b) => [b * P[p].k, Math.min(n, (b + 1) * P[p].k)];
+  const diff = (p, lo, hi) => { const perm = P[p].perm; let x = 0; for (let i = lo; i < hi; i++) { const j = perm[i]; x ^= A[j] ^ w[j]; } return x; };
+  function bisect(p, b, back) {
+    let [lo, hi] = range(p, b);
+    while (hi - lo > 1) {
+      const mid = lo + Math.ceil((hi - lo) / 2); leak++;
+      const bad = diff(p, lo, mid);
+      if (rec) ev.push({ t: 'bis', p, b, lo, hi, mid, ok: !bad, back, leak });
+      if (bad) hi = mid; else lo = mid;
+    }
+    const pos = P[p].perm[lo]; w[pos] ^= 1; fixed++;
+    if (rec) ev.push({ t: 'fix', p, b, pos, back, leak, fixed });
+    return pos;
+  }
+  const oddSet = new Set();          // ids p·2^20 + b of checked blocks whose error parity is currently odd
+  function flipped(pos) {            // a bit changed: toggle the state of every checked block that contains it
+    for (let p = 0; p < P.length; p++) {
+      const b = P[p].blockOf[pos]; if (!P[p].checked[b]) continue;
+      const id = p * 1048576 + b; if (oddSet.has(id)) oddSet.delete(id); else oddSet.add(id);
+    }
+  }
+  function drain() {                 // the cascade: keep correcting until no known block has odd error parity
+    while (oddSet.size) {
+      let best = -1, bestLen = Infinity;
+      for (const id of oddSet) { const p = Math.floor(id / 1048576), b = id % 1048576, [lo, hi] = range(p, b); if (hi - lo < bestLen || (hi - lo === bestLen && id < best)) { best = id; bestLen = hi - lo; } }
+      const p = Math.floor(best / 1048576), b = best % 1048576;
+      flipped(bisect(p, b, true));
+    }
+  }
+  for (let p = 0; p < o.passes; p++) {
+    const k = Math.min(n, k1 << p), perm = new Uint32Array(n);
+    for (let i = 0; i < n; i++) perm[i] = i;
+    if (p > 0) for (let i = n - 1; i > 0; i--) { const j = r.int(i + 1), t = perm[i]; perm[i] = perm[j]; perm[j] = t; }
+    const nb = Math.ceil(n / k), blockOf = new Uint32Array(n);
+    for (let i = 0; i < n; i++) blockOf[perm[i]] = Math.floor(i / k);
+    P.push({ k, perm, nb, blockOf, checked: new Uint8Array(nb) });
+    const leak0 = leak, fixed0 = fixed;
+    if (rec) ev.push({ t: 'pass', p, k, nb, leak });
+    for (let b = 0; b < nb; b++) {
+      const [lo, hi] = range(p, b); leak++;
+      const bad = diff(p, lo, hi); P[p].checked[b] = 1;
+      if (rec) ev.push({ t: 'par', p, b, ok: !bad, leak });
+      if (bad) { oddSet.add(p * 1048576 + b); flipped(bisect(p, b, false)); drain(); }   // flipped() takes this block out again and puts earlier blocks holding the bit in
+    }
+    perPass.push({ pass: p + 1, k, blocks: nb, parities: leak - leak0, fixed: fixed - fixed0, leak });
+    if (k >= n) break;
+  }
+  let residual = 0; for (let i = 0; i < n; i++) if (A[i] !== w[i]) residual++;
+  const hq = h2(errors0 / n);
+  if (rec) ev.push({ t: 'end', leak, fixed, residual });
+  return { key: w, n, k1, leak, fixed, errors0, residual, perPass, passes: P.map(x => ({ k: x.k, perm: x.perm, nb: x.nb })), events: ev,
+    efficiency: errors0 && n ? leak / (n * hq) : null };
+}
+
+/* ---------- key length ---------- */
+/** Large-block (asymptotic) secret key length:  ℓ = n·[1 − h(Q)] − leak_EC − margin,  margin = log2(2 / (ε²·ε)).
+    n·h(Q) is what Eve may know from the photons in the worst case; leak_EC is what she heard during error correction. */
+function keyLength(p) {
+  const eps = p.eps || EPS_DEMO, margin = Math.log2(2 / (eps * eps * eps)), eve = p.n * h2(p.q);
+  const raw = p.n - eve - p.leak - margin;
+  return { l: Math.max(0, Math.floor(raw)), raw, eve, leak: p.leak, margin, n: p.n };
+}
+/** Rigorous finite-size bound (Tomamichel, Lim, Gisin, Renner 2012, eq. 2) with q = 1 (ideal BB84 states):
+    ℓ ≤ n·[1 − h(Q + μ)] − leak_EC − log2(2 / (ε_sec²·ε_cor)),   μ = √[ (n+k)/(nk) · (k+1)/k · ln(4/ε_sec) ]. */
+function keyLengthFinite(p) {
+  const es = p.epsSec || 1e-10, ec = p.epsCor || 1e-10;
+  if (!p.n || !p.k) return { l: 0, raw: -Infinity, mu: Infinity };
+  const mu = Math.sqrt((p.n + p.k) / (p.n * p.k) * (p.k + 1) / p.k * Math.log(4 / es)), x = p.q + mu;
+  const raw = p.n * (1 - (x > .5 ? 1 : h2(x))) - p.leak - Math.log2(2 / (es * es * ec));
+  return { l: Math.max(0, Math.floor(raw)), raw, mu };
+}
+
+/* ---------- privacy amplification: Toeplitz hashing ---------- */
+/** out[i] = XOR over j of seed[i − j + n − 1]·key[j]  (an m × n Toeplitz matrix; seed has n + m − 1 bits).
+    Word-packed: one shifted XOR of the seed per 1-bit of the key. */
+function toeplitz(key, seed, m) {
+  const n = key.length, out = new Uint8Array(m); if (!m) return out;
+  const S = new Uint32Array(((n + m - 1) >>> 5) + 2), O = new Uint32Array((m >>> 5) + 1), W = O.length;
+  for (let i = 0; i < n + m - 1; i++) if (seed[i]) S[i >>> 5] |= 1 << (i & 31);
+  for (let j = 0; j < n; j++) {
+    if (!key[j]) continue;
+    const off = n - 1 - j, wo = off >>> 5, sh = off & 31;
+    if (sh) for (let w = 0; w < W; w++) O[w] ^= (S[wo + w] >>> sh) | (S[wo + w + 1] << (32 - sh));
+    else for (let w = 0; w < W; w++) O[w] ^= S[wo + w];
+  }
+  for (let i = 0; i < m; i++) out[i] = (O[i >>> 5] >>> (i & 31)) & 1;
+  return out;
+}
+function toeplitzSeed(n, m, r) { const s = new Uint8Array(n + m - 1); for (let i = 0; i < s.length; i++) s[i] = r.bit(); return s; }
+
+/* ---------- link: the numbers one part hands to the next ---------- */
+const LINK = {
+  data: null, subs: [],
+  set(d) { this.data = d; this.subs.forEach(f => f(d)); },
+  patch(d) { this.set(Object.assign({}, this.data || {}, d)); },
+  clear() { this.set(null); },
+  on(f) { this.subs.push(f); },
+};
+
+window.BB84_ENGINE = { ANG, THRESHOLD, EPS_DEMO, h2, rng, rngFrom, randomSeed, p0, measure, prepare, tapped, eveBasis, eveMeasure, bobBasis, bobMeasure,
+  run, runAsync, summarize, theory, info, root, crossings, wilson, sampleQBER, cascade, keyLength, keyLengthFinite, toeplitz, toeplitzSeed };
+window.BB84_LINK = LINK;
+})();
+</script>
+
+<script>
+/* =====================================================================
    BB84 in 3D — game script
    Sections: CONFIG · random source · scene (Alice, fibre, Eve, Bob) · coins ·
              labels · camera · clock · tables · photon · round driver ·
@@ -289,7 +621,8 @@ input[type=text]{width:100%}
 'use strict';
 const $ = s => document.querySelector(s);
 const N = 20;                                  // photons per round
-const otherTab = () => { const c = document.body.classList; return c.contains('pp-on') || c.contains('nc-on'); };
+const otherTab = () => { const c = document.body.classList; return c.contains('pp-on') || c.contains('nc-on') || c.contains('bb-on'); };
+const E = window.BB84_ENGINE;                   // all protocol outcomes come from the shared engine (2b-engine.html)
 window.addEventListener('error', e => { document.body.dataset.err = e.message + ' @' + e.lineno; const n = $('#narr'); if (n) { n.textContent = 'Script error: ' + e.message + ' (line ' + (e.lineno || '?') + ')'; n.className = 'flip'; } });
 
 const CONFIG = {
@@ -297,7 +630,10 @@ const CONFIG = {
   restartDelay: 7,      // seconds the key stays on screen before the next round
   siftStep: 0.18,       // seconds per column during sifting
   keyStep: 0.11,        // seconds per key bit reveal
-  forceEveError: true,  // with Eve on: if no error has shown up by the last photon, force one (a 20-photon round would otherwise miss her ~6 % of the time)
+  forceEveError: true,  // Part 1 with Eve on: if no error has shown up by the last photon, force one (a 20-photon round would otherwise miss her ~6 % of the time),
+                        // and make the QBER sample contain at least one wrong bit.  Never applied to the partial Eve of Part 2 or to bulk runs.
+  sampleFrac: 0.5,      // share of the sifted key that is revealed to estimate the QBER (slider)
+  sampleStep: 0.45,     // seconds per revealed sample bit
 };
 
 const COL = {
@@ -360,6 +696,8 @@ const Rng = {
     else { dot.className = 'err'; txt.textContent = 'QRNG pool empty — falling back to CSPRNG'; }
   },
 };
+
+const ER = E.rngFrom(() => Rng.bit());          // the engine draws its randomness from the selected source
 
 /* ------------------------------------------------------------------ */
 /* Renderer, scene, lights */
@@ -500,16 +838,17 @@ const alice = new THREE.Group(); alice.position.x = AX; scene.add(alice);
   alice.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(cablePts), 20, .035, 8), M.dark));
 }
 
-/* FIBRE (quantum channel): curved run from Alice, straight middle section (where Eve can be spliced in), curved run to Bob */
-const EV_L = -3.6, EV_R = 3.6;                                   // the straight middle section Eve replaces
-const fibreL = new THREE.CatmullRomCurve3([new THREE.Vector3(-8.05 + AX, 1, 0), new THREE.Vector3(-7.6 + AX, .9, .3), new THREE.Vector3(-5.6 + AX, .65, .7), new THREE.Vector3(-3.0 + AX, .8, .35), new THREE.Vector3(EV_L - .6, 1, 0), new THREE.Vector3(EV_L, 1, 0)]);
+/* FIBRE (quantum channel): one perfectly straight line on the axis y = 1, z = 0, built as three collinear pieces
+   (Alice side, middle section where Eve can be spliced in, Bob side). It never bends or changes shape. */
+const EV_L = -3.6, EV_R = 3.6;                                   // the middle section Eve's inline station occupies
+const fibreL = new THREE.LineCurve3(new THREE.Vector3(-8.05 + AX, 1, 0), new THREE.Vector3(EV_L, 1, 0));
 const fibreM = new THREE.LineCurve3(new THREE.Vector3(EV_L, 1, 0), new THREE.Vector3(EV_R, 1, 0));
-const fibreR = new THREE.CatmullRomCurve3([new THREE.Vector3(EV_R, 1, 0), new THREE.Vector3(EV_R + .6, 1, 0), new THREE.Vector3(3.0 + BX, .8, -.35), new THREE.Vector3(5.2 + BX, .65, -.6), new THREE.Vector3(6.0 + BX, .9, -.2), new THREE.Vector3(6.35 + BX, 1, 0)]);
+const fibreR = new THREE.LineCurve3(new THREE.Vector3(EV_R, 1, 0), new THREE.Vector3(6.35 + BX, 1, 0));
 const fibreCurve = new THREE.CurvePath(); fibreCurve.add(fibreL); fibreCurve.add(fibreM); fibreCurve.add(fibreR);
 let fibreMid;                                                    // the middle piece (hidden while Eve is on)
 {
   const mk = (c, seg, mat, r, rs) => { const t = new THREE.Mesh(new THREE.TubeGeometry(c, seg, r, rs), mat); t.castShadow = true; return t; };
-  scene.add(mk(fibreL, 80, M.fibre, .085, 14), mk(fibreL, 80, M.core, .03, 8), mk(fibreR, 80, M.fibre, .085, 14), mk(fibreR, 80, M.core, .03, 8));
+  scene.add(mk(fibreL, 4, M.fibre, .085, 14), mk(fibreL, 4, M.core, .03, 8), mk(fibreR, 4, M.fibre, .085, 14), mk(fibreR, 4, M.core, .03, 8));
   fibreMid = new THREE.Group(); fibreMid.add(mk(fibreM, 4, M.fibre, .085, 14), mk(fibreM, 4, M.core, .03, 8)); scene.add(fibreMid);
   const post = (p, parent) => { const m = cyl(.04, p.y, M.dark, 10); m.position.set(p.x, p.y / 2, p.z); parent.add(m); };
   for (const u of [.25, .55, .85]) { post(fibreL.getPointAt(u), scene); post(fibreR.getPointAt(1 - u), scene); }
@@ -519,30 +858,6 @@ const PBS = new THREE.Vector3(7.95 + BX, 1, 0);
 const toBobPBS = new THREE.LineCurve3(new THREE.Vector3(6.35 + BX, 1, 0), PBS.clone());
 // Alice → Bob (no Eve): whole fibre + straight run through Bob's wheel into his splitter
 const pathAB = new THREE.CurvePath(); pathAB.add(fibreL); pathAB.add(fibreM); pathAB.add(fibreR); pathAB.add(toBobPBS);
-
-/* EVE — intercept & resend station spliced into the fibre's middle section (hidden until switched on) */
-const eve = new THREE.Group(); scene.add(eve);
-const EPBS = new THREE.Vector3(-1.4, 1, 0);
-let pathAE, pathEB;
-{
-  const plate = box(EV_R - EV_L + .2, .25, 3.6, M.plateEve); plate.position.set(0, .125, .55); eve.add(plate);
-  Object.assign(eve, mkWheel(eve, new THREE.Vector3(-2.6, 1, 0), M.bodyEve));
-  mkPBS(eve, EPBS);
-  eve.dets = [mkDet(eve, new THREE.Vector3(-0.15, 1, 0), new THREE.Vector3(1, 0, 0), M.bodyEve),       // transmitted
-              mkDet(eve, new THREE.Vector3(-1.4, 1, 1.45), new THREE.Vector3(0, 0, 1), M.bodyEve)];    // reflected
-  // re-emitter: a fresh single-photon source pointing on down the fibre towards Bob
-  eve.src = mkSource(eve, new THREE.Vector3(1.6, 1, 0), new THREE.Vector3(3, 1, 0), M.bodyEve);
-  const srcOut = new THREE.Vector3(2.25, 1, 0);
-  // short pink fibre stubs: fibre end → Eve's wheel, and re-emitter → fibre start
-  const stubIn = new THREE.LineCurve3(new THREE.Vector3(EV_L, 1, 0), new THREE.Vector3(-3.15, 1, 0));
-  const stubOut = new THREE.LineCurve3(srcOut.clone(), new THREE.Vector3(EV_R, 1, 0));
-  for (const c of [stubIn, stubOut]) { const t = new THREE.Mesh(new THREE.TubeGeometry(c, 4, .085, 12), M.fibreEve); t.castShadow = true; eve.add(t); }
-  const ebox = box(1.3, .5, .7, M.bodyEve); ebox.position.set(1.4, .5, 1.6); eve.add(ebox);
-  // photon paths: Alice → Eve's splitter, and Eve's re-emitter → Bob's splitter
-  pathAE = new THREE.CurvePath(); pathAE.add(fibreL); pathAE.add(new THREE.LineCurve3(new THREE.Vector3(EV_L, 1, 0), EPBS.clone()));
-  pathEB = new THREE.CurvePath(); pathEB.add(stubOut); pathEB.add(fibreR); pathEB.add(toBobPBS);
-  eve.visible = false;
-}
 
 /* BOB */
 const bob = new THREE.Group(); bob.position.x = BX; scene.add(bob);
@@ -555,7 +870,7 @@ const bob = new THREE.Group(); bob.position.x = BX; scene.add(bob);
   bob.dets.forEach(d => d.face.x += BX);                        // detector faces in world space
   const ebox = box(1.2, .5, .8, M.body); ebox.position.set(9.6, .5, 2.1); bob.add(ebox);
 }
-const allDets = () => [...bob.dets, ...eve.dets];
+const allDets = () => [...bob.dets, ...EVE.inline.dets, ...EVE.tap.dets];
 
 /* CLASSICAL CHANNEL (public): dashed arc above the bench, pulses during sifting */
 const chanCurve = new THREE.QuadraticBezierCurve3(new THREE.Vector3(-9.2 + AX, 2.9, -.4), new THREE.Vector3(-.5, 6.6, -1.4), new THREE.Vector3(8.4 + BX, 2.9, -.4));
@@ -595,22 +910,15 @@ const L = {
   alice: new Label('', new THREE.Vector3(-9.25 + AX, 3.05, .6), -2).set('<b>ALICE</b><small>single-photon source</small>'),
   state: new Label('', new THREE.Vector3(-8.25 + AX, .3, .4), 40).set('state plate<small>waiting…</small>').detail(),
   qrng:  new Label('', new THREE.Vector3(-9.9 + AX, .25, 1.9), 26).set('<b>QRNG</b><small>2 random bits per shot</small>').detail(),
-  fibre: new Label('', new THREE.Vector3(-5.6 + AX, .95, .7)).set('optical fibre<small>quantum channel</small>'),
+  fibre: new Label('', new THREE.Vector3(-5.6 + AX, 1.1, 0)).set('optical fibre<small>quantum channel</small>'),
   bob:   new Label('', new THREE.Vector3(6.95 + BX, .3, .5), 34).set('<b>BOB</b> basis selector<small>waiting…</small>'),
   pbs:   new Label('', new THREE.Vector3(8.6 + BX, .3, -1.2), 10).set('<small>polarising beam-splitter</small>').detail(),
   det0:  new Label('det', new THREE.Vector3(9.8 + BX, 1.55, 0)).set('Detector <b class="b0">0</b> · transmitted<small class="cnt">0 clicks</small>'),
   det1:  new Label('det', new THREE.Vector3(7.95 + BX, 1.55, 2.1)).set('Detector <b class="b1">1</b> · reflected<small class="cnt">0 clicks</small>'),
   chan:  new Label('', new THREE.Vector3(-.5, 4.9, -1.0)).set('public classical channel<small>Alice and Bob compare bases — not bits</small>'),
-  eve:   new Label('eve', new THREE.Vector3(-3.4, .3, 2.3), 10).set('<b>EVE</b> intercept &amp; resend<small>spliced into the fibre</small>'),
-  eveBasis: new Label('eve', new THREE.Vector3(-2.6, .3, -.7), 30).set('Eve\'s basis<small>waiting…</small>').detail(),
-  eveDet0: new Label('det eve', new THREE.Vector3(-0.15, 1.55, 0)).set('Eve det <b class="b0">0</b><small class="cnt">0 clicks</small>').detail(),
-  eveDet1: new Label('det eve', new THREE.Vector3(-1.4, 1.55, 1.45)).set('Eve det <b class="b1">1</b><small class="cnt">0 clicks</small>').detail(),
-  eveSrc: new Label('eve', new THREE.Vector3(1.6, .3, -.6), 30).set('<small>re-emitter</small>').detail(),
 };
 for (const k in L) labels.push(L[k]);
 L.chan.visible = false;
-const eveLabels = [L.eve, L.eveBasis, L.eveDet0, L.eveDet1, L.eveSrc];
-eveLabels.forEach(l => l.visible = false);
 
 /* COINS (shown on basis mismatch) — one above Bob's splitter, one above Eve's */
 const coinMats = (() => {
@@ -638,7 +946,56 @@ class Coin {
     this.mesh.rotation.y = spinU * Math.PI * .5;
   }
 }
-const coinBob = new Coin(PBS), coinEve = new Coin(EPBS);
+const coinBob = new Coin(PBS);
+
+/* EVE — two intercept-and-resend stations, hidden until used.
+   inline (Part 1): spliced into the middle section of the fibre, on the fibre's own axis.
+   tap    (Part 2): a parallel line beside the fibre, joined to it by two couplers that sit ON the fibre; the fibre itself
+                    is untouched.  A coupler diverts a photon to her with probability f; she measures it and re-injects a
+                    fresh photon through the second coupler (lossless, so Bob always receives something). */
+const TAP_Z = 2.4, CPL = 3.3;
+function mkEve(dz, tap) {
+  const g = new THREE.Group(); g.visible = false; scene.add(g);
+  const V3 = (x, y, z) => new THREE.Vector3(x, y, z), line = (a, b) => new THREE.LineCurve3(a, b);
+  const tube = (c, mat, r, rs) => { const t = new THREE.Mesh(new THREE.TubeGeometry(c, 4, r, rs), mat); t.castShadow = r > .05; g.add(t); };
+  const pbs = V3(-1.4, 1, dz);
+  const plate = box(EV_R - EV_L + .2, .25, 3.6, M.plateEve); plate.position.set(0, .125, .55 + dz); g.add(plate);
+  const wh = mkWheel(g, V3(-2.6, 1, dz), M.bodyEve);
+  mkPBS(g, pbs);
+  const dets = [mkDet(g, V3(-0.15, 1, dz), V3(1, 0, 0), M.bodyEve),          // transmitted
+                mkDet(g, V3(-1.4, 1, 1.45 + dz), V3(0, 0, 1), M.bodyEve)];     // reflected
+  const src = mkSource(g, V3(1.6, 1, dz), V3(3, 1, dz), M.bodyEve);            // re-emitter pointing on towards Bob
+  const ebox = box(1.3, .5, .7, M.bodyEve); ebox.position.set(1.4, .5, 1.6 + dz); g.add(ebox);
+  const pathIn = new THREE.CurvePath(), pathOut = new THREE.CurvePath();       // Alice → Eve's splitter, Eve's re-emitter → Bob's splitter
+  if (!tap) {
+    // the fibre simply runs into her station and out again: same colour, same axis
+    const stubIn = line(V3(EV_L, 1, 0), V3(-3.15, 1, 0)), stubOut = line(V3(2.25, 1, 0), V3(EV_R, 1, 0));
+    for (const c of [stubIn, stubOut]) { tube(c, M.fibre, .085, 14); tube(c, M.core, .03, 8); }
+    pathIn.add(fibreL); pathIn.add(line(V3(EV_L, 1, 0), pbs.clone()));
+    pathOut.add(stubOut); pathOut.add(fibreR); pathOut.add(toBobPBS);
+  } else {
+    for (const x of [-CPL, CPL]) { const c = box(.6, .36, .36, M.bodyEve); c.position.set(x, 1, 0); g.add(c); }
+    const a1 = line(V3(-CPL, 1, 0), V3(-CPL, 1, dz)), a2 = line(V3(-CPL, 1, dz), V3(-3.15, 1, dz));
+    const b1 = line(V3(2.25, 1, dz), V3(CPL, 1, dz)), b2 = line(V3(CPL, 1, dz), V3(CPL, 1, 0));
+    for (const c of [a1, a2, b1, b2]) tube(c, M.fibreEve, .07, 12);
+    pathIn.add(fibreL); pathIn.add(line(V3(EV_L, 1, 0), V3(-CPL, 1, 0))); pathIn.add(a1); pathIn.add(line(V3(-CPL, 1, dz), pbs.clone()));
+    pathOut.add(b1); pathOut.add(b2); pathOut.add(line(V3(CPL, 1, 0), V3(EV_R, 1, 0))); pathOut.add(fibreR); pathOut.add(toBobPBS);
+  }
+  const lab = {
+    main: new Label('eve', V3(-3.4, .3, 2.3 + dz), 10).set(tap ? '<b>EVE</b> taps the line<small>measures only some of the photons</small>' : '<b>EVE</b> intercept &amp; resend<small>spliced into the fibre</small>'),
+    basis: new Label('eve', V3(-2.6, .3, -.7 + dz), 30).set('Eve\'s basis<small>waiting…</small>').detail(),
+    det0: new Label('det eve', V3(-0.15, 1.55, dz)).set('Eve det <b class="b0">0</b><small class="cnt">0 clicks</small>').detail(),
+    det1: new Label('det eve', V3(-1.4, 1.55, 1.45 + dz)).set('Eve det <b class="b1">1</b><small class="cnt">0 clicks</small>').detail(),
+    src: new Label('eve', V3(1.6, .3, -.6 + dz), 30).set('<small>re-emitter</small>').detail(),
+  };
+  if (tap) lab.cpl = new Label('eve', V3(-CPL, 1.25, 0)).set('<small>coupler · diverts a fraction <i>f</i></small>').detail();
+  const all = Object.values(lab); all.forEach(l => { l.visible = false; labels.push(l); });
+  const coin = new Coin(pbs);
+  return { g, spin: wh.spin, bars: wh.bars, dets, src, pbs, coin, pathIn, pathOut, lab,
+    show(on) { g.visible = on; all.forEach(l => l.visible = on); if (!on) coin.stop(); } };
+}
+const EVE = { inline: mkEve(0, false), tap: mkEve(TAP_Z, true) };
+const eveSt = () => EVE[G.eveMode === 'tap' ? 'tap' : 'inline'];
 
 /* ------------------------------------------------------------------ */
 /* Camera: orbit (drag), zoom (wheel/pinch), pan (right-drag / 2-finger), presets, follow */
@@ -650,7 +1007,7 @@ const cam = {
 const PRESETS = {
   overview: { target: [3.4, 2.6, 0], az: .5, el: .4, r: 27 },
   alice:    { target: [-9.1 + AX, 1.1, .4], az: .95, el: .32, r: 6.2 },
-  fibre:    { target: [-5.6 + AX, .9, .3], az: .35, el: .55, r: 8.5 },
+  fibre:    { target: [-5.6 + AX, 1, 0], az: .35, el: .55, r: 8.5 },
   eve:      { target: [-.3, 2.2, .4], az: -.35, el: .3, r: 9.2 },
   bob:      { target: [8.2 + BX, 1.7, .7], az: -.55, el: .3, r: 7.6 },
 };
@@ -658,6 +1015,7 @@ function goPreset(name, dur = 1.1) {
   const p = PRESETS[name]; if (!p) return;
   const to = new THREE.Vector3(...p.target);
   if (name === 'overview' && G.eve) to.y += .8;                            // Eve's table makes the top block taller: push the bench down a little
+  if (name === 'eve' && G.eveMode === 'tap') to.z += TAP_Z * .6;
   cam.tween = { t0: realTime, dur, from: { target: cam.want.target.clone(), az: cam.want.az, el: cam.want.el, r: cam.want.r },
     to: { target: to, az: p.az, el: p.el, r: p.r } };
   $('#follow').checked = false;
@@ -750,7 +1108,7 @@ for (let i = 0; i < N; i++) { const m = document.createElement('i'); siftStrip.a
 function fillCell(td, text, cls) { td.textContent = text; td.className = cls + ' pop'; setTimeout(() => td.classList.remove('pop'), 500); }
 function markColumn(i) { for (const s of [T.A, T.E, T.B]) s.idx.forEach((c, k) => c.classList.toggle('cur', k === i)); }
 function clearTables() {
-  [T.A, T.E, T.B].forEach(s => ['basis', 'bit'].forEach(r => s[r].forEach((td, i) => setTimeout(() => { td.textContent = ''; td.className = ''; }, i * 25))));
+  [T.A, T.E, T.B].forEach(s => ['basis', 'bit'].forEach(r => s[r].forEach((td, i) => after(i * .025, () => { td.textContent = ''; td.className = ''; }))));      // on the simulation clock, so a warp cannot overtake it
   markColumn(-1); siftMarks.forEach(m => m.className = '');
   for (const id of ['#keyA', '#keyB']) { $(id).classList.remove('show'); $(id + ' .bits').innerHTML = ''; }
   $('#banner').className = ''; $('#banner').innerHTML = '';
@@ -761,6 +1119,11 @@ function clearTables() {
 const G = {
   phase: 'idle',                 // idle | running | awaitSift | sifting | keyShown
   round: 0, i: -1, eve: false,
+  part: 'p1',                    // p1 = intercept-resend on every photon (Eve inline) · p2 = partial Eve (tap beside the fibre)
+  eveMode: 'off',                // off | inline | tap
+  eveWanted: false,              // Part 1's Eve toggle, remembered while Part 2 is showing
+  tapF: 0.3,                     // Part 2: fraction of the photons Eve taps
+  key: null,                     // sifted key waiting for the QBER sample
   alice: [], eveRec: [], bob: [], // per photon: {basis, bit}
   errors: 0,                     // errors in kept columns so far this round
   photons: [],
@@ -773,14 +1136,34 @@ function refreshStats() {
   stat('#stMatch', G.stats.photons ? Math.round(100 * G.stats.matched / G.stats.photons) + ' %' : '–');
   stat('#stBits', G.stats.keyBits); stat('#stRej', G.stats.rejected);
 }
-function setEve(on) {
-  G.eve = !!on;
-  eve.visible = G.eve; fibreMid.visible = !G.eve; eveLabels.forEach(l => l.visible = G.eve);
+/** The attack the bench is currently set to, in the engine's terms. */
+const attack = () => G.eveMode === 'off' ? { kind: 'none' } : { kind: 'ir', f: G.eveMode === 'tap' ? G.tapF : 1 };
+function applyEve() {
+  G.eve = G.eveMode !== 'off';
+  EVE.inline.show(G.eveMode === 'inline'); EVE.tap.show(G.eveMode === 'tap'); fibreMid.visible = G.eveMode !== 'inline';
   $('#tblEve').classList.toggle('off', !G.eve); $('#tables').classList.toggle('eveon', G.eve);
-  const b = $('#btnEve'); b.textContent = G.eve ? 'Eve: ON' : 'Eve: off'; b.classList.toggle('on', G.eve);
+  const b = $('#btnEve'); b.textContent = G.eveMode === 'inline' ? 'Eve: ON' : 'Eve: off'; b.classList.toggle('on', G.eveMode === 'inline');
   $('#camEve').style.display = G.eve ? '' : 'none';
-  if (!G.eve) coinEve.stop();
-  if (G.phase === 'running') say(G.eve ? '<b>Eve</b> taps the fibre from the next photon on — she will measure and re-send every one.' : 'Eve leaves the line from the next photon on.', G.eve ? 'eve' : '');
+  document.dispatchEvent(new CustomEvent('bb84:attack'));
+}
+function setEve(on) {
+  G.eveWanted = !!on; if (G.part !== 'p1') return;
+  G.eveMode = on ? 'inline' : 'off'; applyEve();
+  if (G.phase === 'running') say(G.eve ? '<b>Eve</b> cuts into the fibre from the next photon on — she will measure and re-send every one.' : 'Eve leaves the line from the next photon on.', G.eve ? 'eve' : '');
+}
+function setTapF(f) {
+  G.tapF = Math.max(0, Math.min(1, +f || 0));
+  $('#tapF').value = Math.round(G.tapF * 100); $('#tapLbl').textContent = Math.round(G.tapF * 100) + ' %';
+  document.dispatchEvent(new CustomEvent('bb84:attack'));
+}
+/** Switch the bench between Part 1 (Eve inline, all or nothing) and Part 2 (Eve beside the fibre, tapping a fraction). */
+function setPart(p) {
+  if (p !== 'p1' && p !== 'p2') return;
+  document.body.classList.toggle('p2-on', p === 'p2');
+  if (G.part === p) return;
+  G.part = p; G.eveMode = p === 'p2' ? 'tap' : G.eveWanted ? 'inline' : 'off'; applyEve();
+  $('#hdrPart').textContent = p === 'p2' ? 'Part 2 · partial Eve' : 'Part 1 · intercept-resend Eve';
+  resetAll(); goPreset('overview', .6);
 }
 
 /* Photon object: travels a CurvePath into a splitter, waits (coin), goes to a detector face, is absorbed */
@@ -862,8 +1245,8 @@ function bobSelect(basis) {
   L.bob.set(`<b>BOB</b> basis selector → ${basisBig(basis)}<small>${basis ? 'diagonal (×): D → detector 0, A → detector 1' : 'rectilinear (+): V → detector 0, H → detector 1'}</small>`);
 }
 function eveSelect(basis) {
-  wheelSelect(eve, basis);
-  L.eveBasis.set(`Eve's basis guess → ${basisBig(basis)}<small>50 % chance it matches Alice's</small>`);
+  wheelSelect(eveSt(), basis);
+  eveSt().lab.basis.set(`Eve's basis guess → ${basisBig(basis)}<small>50 % chance it matches Alice's</small>`);
 }
 
 /* ------------------------------------------------------------------ */
@@ -878,7 +1261,7 @@ function startRound() {
 function bobHalf(i, ph, inB, inV, tArr, force) {
   const P = CONFIG.period, a = G.alice[i];
   at(tArr - .2 * P, () => {
-    const bb = force ? force.bob : Rng.bit(); G.bob[i].basis = bb; bobSelect(bb);
+    const bb = force ? force.bob : E.bobBasis(ER); G.bob[i].basis = bb; bobSelect(bb);
     fillCell(T.B.basis[i], BASIS_SYM[bb], bcls(bb));
     say(`<b>Bob</b> · his QRNG picks basis ${B(bb)} — he cannot know Alice used ${B(a.basis)}`, 'bob');
   });
@@ -889,7 +1272,7 @@ function bobHalf(i, ph, inB, inV, tArr, force) {
       result = inV; ph.tLeave = tArr + .06 * P;
       say(`Same basis ${B(bb)} at Bob → the splitter sends ${K(inB, inV)} deterministically to detector ${V(inV)}`, 'ok');
     } else {
-      result = force ? force.bobResult : Rng.bit(); ph.tLeave = tArr + .42 * P;
+      result = force ? force.bobResult : E.bobMeasure(ER, E.ANG[inB][inV], bb); ph.tLeave = tArr + .42 * P;
       coinBob.start(tArr, ph.tLeave, result, "Bob's");
       say(`Bases differ at Bob (${B(inB)} arriving vs ${B(bb)}) → ${K(inB, inV)} is 50/50 in his basis: <b>coin flip!</b>`, 'flip');
       at(ph.tLeave - .12 * P, () => coinBob.reveal("Bob's"));
@@ -903,6 +1286,7 @@ function bobHalf(i, ph, inB, inV, tArr, force) {
       const kept = bb === a.basis, err = kept && result !== a.bit;
       if (err) G.errors++;
       if (err) say(`Detector ${V(result)} clicks → Bob records ${V(result)}, but Alice sent ${V(a.bit)} in the <b>same basis</b> — an <b>error</b> only Eve can explain!`, 'eve');
+      else if (kept && G.eveRec[i] && G.eveRec[i].basis !== a.basis) say(`Detector ${V(result)} clicks → Bob records ${V(result)} ✓ — Eve used the wrong basis, but Bob's coin happened to land on Alice's bit: no trace this time`, 'ok');
       else if (kept) say(`Detector ${V(result)} clicks → Bob records ${V(result)} ✓ (same basis as Alice — this bit will be kept)`, 'ok');
       else say(`${match ? 'Detector' : 'Coin says ' + V(result) + ' → detector'} ${result} clicks → Bob records ${V(result)}; his basis differs from Alice's, so this column is discarded at sifting`, 'flip');
       refreshStats();
@@ -912,12 +1296,13 @@ function bobHalf(i, ph, inB, inV, tArr, force) {
 }
 function choose(i) {
   if (G.phase !== 'running') return;
-  const P = CONFIG.period, t0 = simTime, withEve = G.eve;
+  const P = CONFIG.period, t0 = simTime, withEve = G.eve, st = eveSt(), atk = attack(), inline = G.eveMode === 'inline';
   G.i = i; markColumn(i);
-  const basis = Rng.bit(), bit = Rng.bit();
-  G.alice[i] = { basis, bit }; G.bob[i] = { basis: null, bit: null }; G.eveRec[i] = withEve ? { basis: null, bit: null } : null;
-  // guarantee a visible error in Eve rounds: on the last photon with no error yet, make the bases line up so Eve's disturbance shows
-  const force = (withEve && CONFIG.forceEveError && i === N - 1 && G.errors === 0) ? { eve: 1 - basis, bob: basis, bobResult: 1 - bit } : null;
+  const a = E.prepare(ER), basis = a.basis, bit = a.bit;
+  const tap = withEve && E.tapped(ER, atk);                      // Part 1: every photon · Part 2: with probability f
+  G.alice[i] = { basis, bit }; G.bob[i] = { basis: null, bit: null }; G.eveRec[i] = tap ? { basis: null, bit: null } : null;
+  // Part 1 only — guarantee a visible error in Eve rounds: on the last photon with no error yet, make the bases line up so Eve's disturbance shows
+  const force = (inline && CONFIG.forceEveError && i === N - 1 && G.errors === 0) ? { eve: 1 - basis, bob: basis, bobResult: 1 - bit } : null;
   aliceSelect(basis, bit);
   fillCell(T.A.basis[i], BASIS_SYM[basis], bcls(basis));
   after(.1 * P, () => fillCell(T.A.bit[i], bit, vcls(bit)));
@@ -927,36 +1312,40 @@ function choose(i) {
   at(tEmit, () => {
     alice.cap.material.emissiveIntensity = 3; G.stats.photons++; refreshStats();
     say(`Photon <b>${i + 1}</b> leaves Alice as ${K(basis, bit)} and enters the fibre`, 'alice');
-    if (!withEve) {
+    if (!tap) {
       const tArr = tEmit + .55 * P;
       const ph = new Photon(i, basis, bit, tEmit, tArr, pathAB, PBS, bob.dets.map(d => d.face)); G.photons.push(ph);
+      if (withEve) at(tEmit + .22 * P, () => {
+        fillCell(T.E.basis[i], '–', 'skip'); fillCell(T.E.bit[i], '–', 'skip');
+        say(`Photon ${i + 1} passes Eve's coupler <b>untouched</b> — she lets it through and learns nothing about it`, 'ok');
+      });
       bobHalf(i, ph, basis, bit, tArr, null);
       return;
     }
     /* ---- Eve intercepts ---- */
     const tArrE = tEmit + .3 * P;
-    const ph = new Photon(i, basis, bit, tEmit, tArrE, pathAE, EPBS, eve.dets.map(d => d.face)); G.photons.push(ph);
+    const ph = new Photon(i, basis, bit, tEmit, tArrE, st.pathIn, st.pbs, st.dets.map(d => d.face)); G.photons.push(ph);
     at(tEmit + .12 * P, () => {
-      const eb = force ? force.eve : Rng.bit(); G.eveRec[i].basis = eb; eveSelect(eb);
+      const eb = E.eveBasis(ER, atk, force ? force.eve : null).basis; G.eveRec[i].basis = eb; eveSelect(eb);
       fillCell(T.E.basis[i], BASIS_SYM[eb], bcls(eb));
-      say(`<b>Eve</b> taps the fibre and guesses basis ${B(eb)} for photon ${i + 1}`, 'eve');
+      say(inline ? `<b>Eve</b> intercepts photon ${i + 1} and guesses basis ${B(eb)}` : `<b>Eve</b>'s coupler diverts photon ${i + 1} to her; she guesses basis ${B(eb)}`, 'eve');
     });
     at(tArrE, () => {
       const eb = G.eveRec[i].basis, match = eb === basis;
-      let r;
+      const r = E.eveMeasure(ER, a.angle, { axis0: E.ANG[eb][0] }).bit;       // certain when the bases match, a coin flip when they do not
       if (match) {
-        r = bit; ph.tLeave = tArrE + .06 * P;
+        ph.tLeave = tArrE + .06 * P;
         say(`Eve guessed right (${B(eb)}) → she reads ${V(bit)} and the state is <i>not</i> disturbed`, 'eve');
       } else {
-        r = Rng.bit(); ph.tLeave = tArrE + .42 * P;
-        coinEve.start(tArrE, ph.tLeave, r, "Eve's");
+        ph.tLeave = tArrE + .42 * P;
+        st.coin.start(tArrE, ph.tLeave, r, "Eve's");
         say(`Eve guessed wrong (${B(eb)} vs Alice's ${B(basis)}) → her result is a <b>coin flip</b> and the original state is destroyed`, 'eve');
-        at(ph.tLeave - .12 * P, () => coinEve.reveal("Eve's"));
-        at(ph.tLeave, () => coinEve.stop());
+        at(ph.tLeave - .12 * P, () => st.coin.reveal("Eve's"));
+        at(ph.tLeave, () => st.coin.stop());
       }
       ph.dest = r; ph.tDetect = ph.tLeave + .14 * P; ph.tGone = ph.tDetect + .1 * P;
       at(ph.tDetect, () => {
-        click(eve.dets[r], r ? L.eveDet1 : L.eveDet0, r);
+        click(st.dets[r], r ? st.lab.det1 : st.lab.det0, r);
         G.eveRec[i].bit = r; fillCell(T.E.bit[i], r, vcls(r));
         say(`Eve's detector ${V(r)} clicks → she records ${V(r)} in basis ${B(eb)}`, 'eve');
       });
@@ -964,8 +1353,8 @@ function choose(i) {
       // resend: a fresh photon in the state Eve measured
       const tRe = ph.tDetect + .08 * P, tArrB = tRe + .5 * P;
       at(tRe, () => {
-        eve.src.cap.material.emissiveIntensity = 3;
-        const ph2 = new Photon(i, eb, r, tRe, tArrB, pathEB, PBS, bob.dets.map(d => d.face), `Eve's copy of ${i + 1}`); G.photons.push(ph2);
+        st.src.cap.material.emissiveIntensity = 3;
+        const ph2 = new Photon(i, eb, r, tRe, tArrB, st.pathOut, PBS, bob.dets.map(d => d.face), `Eve's copy of ${i + 1}`); G.photons.push(ph2);
         say(`Eve re-sends a fresh photon ${K(eb, r)} — a copy of what <i>she</i> saw${match ? '' : ', not of what Alice sent (' + K(basis, bit) + ')'}`, 'eve');
         bobHalf(i, ph2, eb, r, tArrB, force);
       });
@@ -1003,41 +1392,79 @@ function sift() {
     const mk = (row, bits) => bits.map(b => { const s = document.createElement('span'); s.textContent = b; s.className = vcls(b); $(row + ' .bits').appendChild(s); return s; });
     $('#keyA').classList.add('show'); $('#keyB').classList.add('show');
     const spansA = mk('#keyA', keyA), spansB = mk('#keyB', keyB);
-    say(`<b>${kept.length}</b> of ${N} bases matched (expected ≈ 50 %). The surviving bits form the <b>sifted key</b> — now Alice and Bob compare them…`, 'ok');
+    say(`<b>${kept.length}</b> of ${N} bases matched (expected ≈ 50 %). The surviving bits form the <b>sifted key</b>…`, 'ok');
     kept.forEach((_, k) => after(.3 + k * CONFIG.keyStep, () => {
       spansA[k].classList.add('show'); spansB[k].classList.add('show');
       if (keyA[k] !== keyB[k]) { spansA[k].classList.add('err'); spansB[k].classList.add('err'); }
     }));
-    after(.3 + kept.length * CONFIG.keyStep + .5, () => showKey(keyA, keyB));
+    after(.3 + kept.length * CONFIG.keyStep + .5, () => keysShown(Uint8Array.from(keyA), Uint8Array.from(keyB), spansA, spansB));
   });
 }
-function showKey(keyA, keyB) {
+/* The sifted key is on screen (we see both rows; Alice and Bob each know only their own). Next: estimate the QBER. */
+function keysShown(keyA, keyB, sA, sB) {
+  G.phase = 'awaitSample'; G.key = { keyA, keyB, sA, sB };
+  const errs = keyA.reduce((c, v, k) => c + (v !== keyB[k]), 0);
+  say(`Sifted key: <b>${keyA.length} bits</b>. ${errs ? `We can see ${errs} mismatch${errs > 1 ? 'es' : ''} (red)` : 'To us the two rows look identical'} — but Alice and Bob each know only <b>their own</b> row. To find out how many bits disagree they must sacrifice a random sample: press <b>ESTIMATE QBER</b>.`, errs ? 'eve' : 'ok');
+  $('#actionBtn').textContent = 'ESTIMATE QBER'; $('#actionSub').textContent = 'reveal a random sample of the key, compare it, throw it away'; $('#action').classList.add('show');
+  if ($('#autosift').checked) after(1.5, estimate);
+}
+/* QBER estimation: a random part of the sifted key is announced publicly, compared, and discarded. */
+function estimate() {
+  if (G.phase !== 'awaitSample') return;
+  G.phase = 'sampling'; $('#action').classList.remove('show');
+  const { keyA, keyB, sA, sB } = G.key;
+  const q = E.sampleQBER(keyA, keyB, CONFIG.sampleFrac, ER, { mustCatch: G.eveMode === 'inline' && CONFIG.forceEveError });
+  if (!q.k) { showKey(q); return; }
+  chan.pulses.forEach(p => p.visible = true); chan.line.material.opacity = .9; L.chan.visible = true;
+  say(`<b>QBER estimation</b> · they pick <b>${q.k}</b> of the ${q.n} key bits at random and announce those bits over the public channel`, 'ok');
+  let seen = 0;
+  q.idx.forEach((ix, j) => after(.9 + j * CONFIG.sampleStep, () => {
+    const bad = keyA[ix] !== keyB[ix]; if (bad) seen++;
+    for (const s of [sA[ix], sB[ix]]) { s.classList.add('smp'); if (bad) s.classList.add('err'); }
+    say(`Sample bit ${j + 1} of ${q.k}: Alice announces ${V(keyA[ix])}, Bob announces ${V(keyB[ix])} → ${bad ? '<b>they differ!</b>' : 'same ✓'} · ${seen} error${seen === 1 ? '' : 's'} so far`, bad ? 'eve' : 'ok');
+  }));
+  const tEnd = .9 + q.k * CONFIG.sampleStep + .7;
+  after(tEnd, () => {
+    q.idx.forEach(ix => { sA[ix].classList.add('gone'); sB[ix].classList.add('gone'); });
+    say(`Those ${q.k} bits are now public knowledge, so they are <b>thrown away</b>: the key shrinks from ${q.n} to <b>${q.n - q.k} bits</b>.`, 'flip');
+  });
+  after(tEnd + 1.8, () => {
+    chan.pulses.forEach(p => p.visible = false); chan.line.material.opacity = .25; L.chan.visible = false;
+    showKey(q);
+  });
+}
+/* Verdict from the sample (q = result of E.sampleQBER): keep what is left of the key, or abort. */
+function showKey(q) {
   G.phase = 'keyShown';
-  const sA = keyA.join(''), sB = keyB.join(''), errs = [...sA].filter((c, k) => c !== sB[k]).length, equal = errs === 0;
-  const qber = sA.length ? Math.round(100 * errs / sA.length) : 0;
+  const sA = Array.from(q.remA).join(''), sB = Array.from(q.remB).join(''), hidden = [...sA].filter((c, k) => c !== sB[k]).length;
+  const pc = x => Math.round(100 * x), lim = pc(E.THRESHOLD), ok = !q.k || q.verdict === 'proceed', qber = pc(q.qHat);
+  const est = q.k ? `Sample: ${q.e} of ${q.k} wrong → QBER ≈ <b>${qber} %</b> <small>(95 %: ${pc(q.ci[0])}–${pc(q.ci[1])} %)</small>` : 'No bits left to sample';
   const banner = $('#banner');
-  banner.className = 'show ' + (equal ? 'ok' : 'bad');
-  banner.innerHTML = equal
-    ? `✓ Keys match — ${sA.length}-bit shared secret <span class="mono">${sA || '(empty)'}</span>`
-    : `✗ ${errs} of ${sA.length} bits differ (QBER ${qber} %) — eavesdropper detected · <b>KEY REJECTED</b>`;
-  G.stats.rounds++; if (equal) G.stats.keyBits += sA.length; else G.stats.rejected++; refreshStats();
-  G.keys.push({ round: G.round, bits: sA, bitsB: sB, equal, errs, eve: G.eve });
+  banner.className = 'show ' + (ok ? 'ok' : 'bad');
+  banner.innerHTML = '<span>' + (ok
+    ? `✓ ${est} · below the ${lim} % limit — ${sA.length}-bit key kept <span class="mono">${sA || '(empty)'}</span>`
+    : `✗ ${est} · above the ${lim} % limit — eavesdropper detected · <b>KEY REJECTED</b>`) + '</span>';
+  G.stats.rounds++; if (ok) G.stats.keyBits += sA.length; else G.stats.rejected++; refreshStats();
+  G.keys.push({ round: G.round, bits: sA, bitsB: sB, equal: ok, errs: hidden, eve: G.eve, sample: { k: q.k, e: q.e, qHat: q.qHat, ci: q.ci } });
   const list = $('#keylist'); const empty = list.querySelector('.empty'); if (empty) empty.remove();
-  const div = document.createElement('div'); div.className = 'key' + (equal ? '' : ' bad');
+  const div = document.createElement('div'); div.className = 'key' + (ok ? '' : ' bad');
   const bitsHtml = (s, other) => [...s].map((c, k) => `<span class="c${c}${other && other[k] !== c ? ' e' : ''}">${c}</span>`).join('');
-  div.innerHTML = equal
+  div.innerHTML = ok && !hidden
     ? `<div class="meta"><b>Round ${G.round}</b><span>${sA.length} bits · accepted</span></div><div class="bits">${bitsHtml(sA)}</div>`
-    : `<div class="meta"><b>Round ${G.round}</b><span class="rej">REJECTED · QBER ${qber} %</span></div>
+    : `<div class="meta"><b>Round ${G.round}</b><span class="${ok ? 'warn' : 'rej'}">${ok ? 'accepted · ' + hidden + ' hidden error' + (hidden > 1 ? 's' : '') : 'REJECTED · QBER ≈ ' + qber + ' %'}</span></div>
        <div class="lbl">Alice</div><div class="bits">${bitsHtml(sA, sB)}</div><div class="lbl">Bob</div><div class="bits">${bitsHtml(sB, sA)}</div>`;
   list.prepend(div);
   const nk = G.keys.filter(k => k.equal).length, nr = G.keys.length - nk;
   $('#keyCount').textContent = `${nk} accepted${nr ? ' · ' + nr + ' rejected' : ''}`;
   const all = G.keys.filter(k => k.equal).map(k => k.bits).join('');
   $('#allbits').textContent = all ? `Accepted key material: ${all}` : '';
-  say(equal
-    ? `<b>Round ${G.round} done.</b> Alice's and Bob's keys are <b>identical</b> — no eavesdropper, so sifting alone gives a shared secret. Next round in <b><span id="cd">${CONFIG.restartDelay}</span></b> s`
-    : `<b>Round ${G.round} done.</b> ${errs} of ${sA.length} sifted bits disagree (QBER ${qber} %${qber > 11 ? ', far above the ~11 % limit' : ' — in this noise-free model even one disagreement proves tampering'}). Alice and Bob <b>throw the key away</b> — Eve's measurements gave her away. Next round in <b><span id="cd">${CONFIG.restartDelay}</span></b> s`,
-    equal ? 'ok' : 'eve');
+  const cd = `Next round in <b><span id="cd">${CONFIG.restartDelay}</span></b> s`;
+  say(!ok
+      ? `<b>Round ${G.round} done.</b> ${q.e} of the ${q.k} sampled bits disagree — an estimated QBER of ${qber} %, above the ${lim} % limit. Alice and Bob <b>throw the key away</b>: Eve's measurements gave her away. ${cd}`
+      : hidden
+        ? `<b>Round ${G.round} done.</b> The sample looked clean enough, so the key is kept — yet ${hidden} wrong bit${hidden > 1 ? 's are' : ' is'} still hiding in it. A ${q.k}-bit sample is far too small to be sure; try a <b>bulk run</b>. ${cd}`
+        : `<b>Round ${G.round} done.</b> No errors in the sample, so the remaining ${sA.length} bits are kept. With only ${q.k} sample bits the true QBER could still be up to ${pc(q.ci[1])} % — real systems sample thousands (try a <b>bulk run</b>). ${cd}`,
+    ok ? 'ok' : 'eve');
   $('#actionBtn').textContent = 'NEXT ROUND ▶'; $('#actionSub').textContent = 'or wait for the countdown'; $('#action').classList.add('show');
   for (let s = 1; s <= CONFIG.restartDelay; s++) after(s, () => { if (G.phase !== 'keyShown') return; const cd = $('#cd'); if (cd) cd.textContent = CONFIG.restartDelay - s; });
   after(CONFIG.restartDelay, () => { if (G.phase === 'keyShown') nextRound(); });
@@ -1051,13 +1478,13 @@ function nextRound() {
 function resetAll() {
   events.length = 0; tweens.length = 0;
   [...G.photons].forEach(p => p.dispose());
-  coinBob.stop(); coinEve.stop();
+  coinBob.stop(); EVE.inline.coin.stop(); EVE.tap.coin.stop(); G.key = null;
   chan.pulses.forEach(p => p.visible = false); chan.line.material.opacity = .25; L.chan.visible = false;
-  [[bob.dets[0], L.det0], [bob.dets[1], L.det1], [eve.dets[0], L.eveDet0], [eve.dets[1], L.eveDet1]].forEach(([d, l]) => { d.count = 0; l.el.querySelector('.cnt').textContent = '0 clicks'; });
+  [[bob.dets[0], L.det0], [bob.dets[1], L.det1], ...[EVE.inline, EVE.tap].flatMap(st => [[st.dets[0], st.lab.det0], [st.dets[1], st.lab.det1]])].forEach(([d, l]) => { d.count = 0; l.el.querySelector('.cnt').textContent = '0 clicks'; });
   G.stats = { rounds: 0, photons: 0, matched: 0, keyBits: 0, rejected: 0 }; G.keys = []; G.round = 0; refreshStats();
   $('#keylist').innerHTML = '<div class="empty">No key yet — the first 20 photons are on their way.</div>'; $('#keyCount').textContent = ''; $('#allbits').textContent = '';
   clearTables(); $('#action').classList.remove('show');
-  L.state.set('state plate<small>waiting…</small>'); L.bob.set('<b>BOB</b> basis selector<small>waiting…</small>'); L.eveBasis.set('Eve\'s basis guess<small>waiting…</small>');
+  L.state.set('state plate<small>waiting…</small>'); L.bob.set('<b>BOB</b> basis selector<small>waiting…</small>'); [EVE.inline, EVE.tap].forEach(st => st.lab.basis.set('Eve\'s basis<small>waiting…</small>'));
   G.phase = 'idle'; after(.4, startRound);
 }
 
@@ -1069,7 +1496,9 @@ function togglePause() {
 $('#btnRun').onclick = togglePause;
 $('#btnReset').onclick = resetAll;
 $('#btnEve').onclick = () => setEve(!G.eve);
-$('#actionBtn').onclick = () => { if (G.phase === 'awaitSift') sift(); else if (G.phase === 'keyShown') nextRound(); };
+$('#actionBtn').onclick = () => { if (G.phase === 'awaitSift') sift(); else if (G.phase === 'awaitSample') estimate(); else if (G.phase === 'keyShown') nextRound(); };
+$('#tapF').oninput = e => setTapF(e.target.value / 100);
+$('#smpF').oninput = e => { CONFIG.sampleFrac = e.target.value / 100; $('#smpLbl').textContent = e.target.value + ' %'; };
 $('#speed').oninput = e => { CONFIG.period = +e.target.value; $('#spdLbl').textContent = fmt(CONFIG.period) + ' s'; $('#hdrPeriod').textContent = fmt(CONFIG.period); };
 document.querySelectorAll('[data-cam]').forEach(b => b.onclick = () => goPreset(b.dataset.cam));
 $('#rngSrc').onchange = e => { Rng.mode = e.target.value; $('#rngUrlRow').classList.toggle('show', Rng.mode === 'qrng'); Rng.status(); };
@@ -1087,13 +1516,16 @@ if (qs.has('seed')) {
   const mulberry = () => { s = (s + 0x6D2B79F5) >>> 0; let t = s; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
   Rng.custom = () => mulberry() < .5 ? 0 : 1; Rng.status(); $('#rngTxt').textContent = 'seeded PRNG (?seed=' + qs.get('seed') + ')';
 }
-setEve(qs.get('eve') === '1');
+if (qs.has('tapf')) G.tapF = Math.max(0, Math.min(1, (+qs.get('tapf') || 0) / 100));
+if (qs.has('sample')) { $('#smpF').value = qs.get('sample'); $('#smpF').dispatchEvent(new Event('input')); }
+setTapF(G.tapF); setEve(qs.get('eve') === '1');
 
 /* ------------------------------------------------------------------ */
 /* Frame loop */
+let VW = innerWidth;                              // width of the 3D view: the window, minus the Lab panel when it is docked on the right
 function resize() {
-  const w = innerWidth, h = innerHeight;
-  renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix();
+  const w = VW = ui.clientWidth || innerWidth, h = innerHeight;
+  renderer.setSize(w, h, true); camera.aspect = w / h; camera.updateProjectionMatrix();
 }
 addEventListener('resize', resize); resize();
 
@@ -1122,18 +1554,18 @@ function frame(now) {
   const decay = paused ? 0 : 1;
   alice.led.material.emissiveIntensity += (.25 - alice.led.material.emissiveIntensity) * Math.min(1, dt * 4) * decay;
   alice.cap.material.emissiveIntensity += (.35 - alice.cap.material.emissiveIntensity) * Math.min(1, dt * 5) * decay;
-  eve.src.cap.material.emissiveIntensity += (.35 - eve.src.cap.material.emissiveIntensity) * Math.min(1, dt * 5) * decay;
+  for (const st of [EVE.inline, EVE.tap]) st.src.cap.material.emissiveIntensity += (.35 - st.src.cap.material.emissiveIntensity) * Math.min(1, dt * 5) * decay;
   for (const d of allDets()) {
     if (!paused) { d.flash = Math.max(0, d.flash - dt * 2.2); d.ringT = Math.min(1, d.ringT + dt * 1.8); }
     d.lensMat.emissiveIntensity = d.flash * 3;
     d.ring.scale.setScalar(1 + d.ringT * 1.6); d.ring.material.opacity = 1 - d.ringT;
   }
-  coinBob.update(simTime); coinEve.update(simTime);
+  coinBob.update(simTime); EVE.inline.coin.update(simTime); EVE.tap.coin.update(simTime);
   if (L.chan.visible) chan.pulses.forEach((p, i) => { const u = ((simTime * .35 + i / 6) % 1); chanCurve.getPointAt(i % 2 ? 1 - u : u, p.position); });
   M.core.opacity = .3 + .12 * Math.sin(simTime * 3);
 
   renderer.render(scene, camera);
-  const w = innerWidth, h = innerHeight; for (const l of labels) l.update(w, h);
+  const h = innerHeight; for (const l of labels) l.update(VW, h);
   document.body.dataset.frames = (+document.body.dataset.frames || 0) + 1; document.body.dataset.sim = simTime.toFixed(2);
 }
 canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); say('WebGL context lost — reload the page (F5).', 'flip'); });
@@ -1145,24 +1577,16 @@ after(1.2, startRound);
 /* ------------------------------------------------------------------ */
 /* Debug / automation API */
 window.BB84_3D = {
-  G, CONFIG, Rng, camera, scene, coinBob, coinEve,
+  G, CONFIG, Rng, camera, scene, coinBob, coinEve: EVE.inline.coin, EVE, E,
   setRandomSource(fn) { Rng.custom = typeof fn === 'function' ? fn : null; Rng.status(); },
-  setEve, goPreset, sift, nextRound, resetAll, togglePause,
+  setEve, setTapF, setPart, attack, goPreset, sift, estimate, nextRound, resetAll, togglePause, resize,
   get simTime() { return simTime; },
   /** advance the simulation clock quickly (no rendering) — for automated tests */
   warp(seconds, step = 1 / 30) { const was = paused; paused = false; for (let t = 0; t < seconds; t += step) runClock(step); paused = was; for (const p of G.photons) p.update(simTime); },
-  /** pure-logic round, no animation (optionally with Eve): returns records and keys */
-  fastRound(withEve = false) {
-    const A = [], E = [], Bb = [];
-    for (let i = 0; i < N; i++) {
-      const a = { basis: Rng.bit(), bit: Rng.bit() }; A.push(a);
-      let inB = a.basis, inV = a.bit;
-      if (withEve) { const eb = Rng.bit(); const ev = eb === a.basis ? a.bit : Rng.bit(); E.push({ basis: eb, bit: ev }); inB = eb; inV = ev; }
-      const bb = Rng.bit(); Bb.push({ basis: bb, bit: bb === inB ? inV : Rng.bit() });
-    }
-    const kept = A.map((a, i) => a.basis === Bb[i].basis ? i : -1).filter(i => i >= 0);
-    const kA = kept.map(i => A[i].bit).join(''), kB = kept.map(i => Bb[i].bit).join('');
-    return { A, E, B: Bb, kept, keyA: kA, keyB: kB, errors: [...kA].filter((c, k) => c !== kB[k]).length, equal: kA === kB };
+  /** pure-logic round, no animation: the same engine the animation uses (see BB84_ENGINE.run for any N) */
+  fastRound(withEve = false, seed) {
+    const rec = E.run(N, withEve ? { kind: 'ir', f: 1 } : { kind: 'none' }, seed), s = E.summarize(rec);
+    return Object.assign(s, { rec, equal: s.errors === 0 });
   },
 };
 })();
@@ -1175,8 +1599,9 @@ window.BB84_3D = {
      body has class "pp-on" (tabs at the top left, or ?tab=2).
      ===================================================================== -->
 <style>
-#tabs{position:fixed;left:14px;top:58px;z-index:30;display:flex;flex-direction:column;gap:4px}
-#tabs button{font-size:12px;font-weight:600;text-align:left;padding:5px 12px;border-radius:8px;border:1px solid var(--line2);background:var(--panel);color:var(--muted);backdrop-filter:blur(6px);transition:.15s;white-space:nowrap}
+#tabs{position:fixed;left:14px;top:58px;z-index:30;display:flex;flex-direction:column;gap:3px}
+#tabs button.sep{margin-top:5px}
+#tabs button{font-size:11.5px;font-weight:600;text-align:left;padding:3px 11px;border-radius:7px;border:1px solid var(--line2);background:var(--panel);color:var(--muted);backdrop-filter:blur(6px);transition:.15s;white-space:nowrap}
 #tabs button:hover{border-color:var(--accent);color:var(--text)}
 #tabs button.on{background:var(--accent);border-color:var(--accent);color:#061325}
 
@@ -1188,7 +1613,7 @@ body.pp-on #pp{display:flex}
 #pp h3 span{color:var(--accent);letter-spacing:0;text-transform:none;font-weight:600;margin-left:8px}
 
 /* ---------- top band: header · QBER slider · controls ---------- */
-#ppTop{display:grid;grid-template-columns:250px 1fr auto;gap:14px;min-height:184px;flex:none}   /* tall enough to clear the four tabs on the left */
+#ppTop{display:grid;grid-template-columns:250px 1fr auto;gap:14px;min-height:246px;flex:none;align-items:start}   /* tall enough to clear the seven tabs on the left */
 #ppHdr{display:flex;align-items:flex-start;gap:12px}
 .pplogo{width:40px;height:40px;border-radius:10px;background:linear-gradient(135deg,var(--accent),#6a5cff);display:grid;place-items:center;font-weight:800;color:#061325;font-size:12px;letter-spacing:-.5px;flex:none}
 #ppHdr h1{margin:0;font-size:17px;font-weight:700}
@@ -1321,17 +1746,20 @@ body.pp-on #pp{display:flex}
 </style>
 
 <div id="tabs">
-  <button data-tab="1" class="on" title="Part 1 — the 3D optical bench: photons, bases, sifting">Part 1 · Photons &amp; sifting</button>
-  <button data-tab="2" title="Part 2 — error correction and privacy amplification on the sifted key">Part 2 · Error correction &amp; privacy</button>
-  <button data-tab="3" title="No-cloning, part A — one photon meets an analyser in the right or the wrong basis, step by step">No-cloning A · Measuring a qubit</button>
-  <button data-tab="4" title="No-cloning, part B — you are Eve: how many photons can you measure before you leave a fingerprint?">No-cloning B · Fingerprint game</button>
+  <button data-tab="p1" class="on" title="Part 1 — the 3D optical bench: photons, sifting, QBER estimation, with or without an intercept-resend Eve">1 · Intercept-resend Eve</button>
+  <button data-tab="p2" title="Part 2 — Eve taps only a fraction of the photons: information gained versus errors caused">2 · Partial Eve</button>
+  <button data-tab="ec" title="Part 3 — error correction: the simplified parity demo and the real Cascade protocol">3 · Error correction</button>
+  <button data-tab="pa" title="Part 4 — privacy amplification: from the corrected key to the final secret key">4 · Privacy amplification</button>
+  <button data-tab="bb" class="sep" title="Extra — Eve measures in the Breidbart basis, half-way between the two BB84 bases">Extra · Breidbart attack</button>
+  <button data-tab="nca" class="sep" title="No-cloning, part A — one photon meets an analyser in the right or the wrong basis, step by step">No-cloning A · Measuring a qubit</button>
+  <button data-tab="ncb" title="No-cloning, part B — you are Eve: how many photons can you measure before you leave a fingerprint?">No-cloning B · Fingerprint game</button>
 </div>
 
 <div id="pp" data-st="errors">
   <div id="ppTop">
     <div id="ppHdr">
       <div class="pplogo">IonQ</div>
-      <div><h1>BB84 · Part 2</h1><p>From sifted key to secret key</p></div>
+      <div><h1 id="ppTitle">BB84 · Part 3</h1><p>From sifted key to secret key</p></div>
     </div>
 
     <div class="card" id="ppQ">
@@ -1574,6 +2002,7 @@ function setStage(st) {
   $('#ppPrev').disabled = st === 'errors'; $('#ppNext').disabled = st === 'padone';
   if (st !== 'ec' && st !== 'pa') $('#ppStepN').textContent = '';
   bobLabs.forEach(l => { l.textContent = step === 3 ? 'Key' : 'Bob'; });
+  if (document.body.classList.contains('pp-on')) markTab(step === 3 ? 'pa' : 'ec');     // Part 3 and Part 4 share this page
 }
 function showQ() {
   const e = S.e, q = $('#ppQ');
@@ -1840,14 +2269,30 @@ const scale = $('#ppQscale');
   scale.append(s);
 });
 
-function setTab(n) {
-  const on = n === 2; document.body.classList.toggle('pp-on', on);
-  document.body.classList.toggle('nc-on', n === 3 || n === 4);      // tabs 3 and 4 live in 5-nocloning.html
-  document.body.classList.toggle('ncg-on', n === 4);                // 4 = the fingerprint game on the same bench
-  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', +b.dataset.tab === n));
-  document.title = on ? 'BB84 Part 2 — Error correction & privacy amplification' : n === 3 ? 'No-cloning A — Measuring a qubit' : n === 4 ? 'No-cloning B — The fingerprint game' : 'BB84 in 3D — Photon by Photon';
+/* Tabs.  Part 1 and Part 2 are the 3D bench (3-script.html), Part 3 and Part 4 are this page (one state machine:
+   Part 3 = stages errors/ec/ecdone, Part 4 = pa/padone), "bb" is the Breidbart page (4b-lab.html), nca/ncb are the
+   no-cloning tabs (5-nocloning.html, which only looks at the body classes nc-on / ncg-on).  Old numeric ids still work. */
+const TABS = { p1: 'BB84 in 3D — Part 1: intercept-resend Eve', p2: 'BB84 in 3D — Part 2: partial Eve', ec: 'BB84 Part 3 — Error correction',
+  pa: 'BB84 Part 4 — Privacy amplification', bb: 'BB84 — Breidbart attack', nca: 'No-cloning A — Measuring a qubit', ncb: 'No-cloning B — The fingerprint game' };
+const ALIAS = { 1: 'p1', 2: 'ec', 3: 'nca', 4: 'ncb' };
+let curTab = 'p1';
+function markTab(t) {
+  curTab = t;
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === t));
+  document.title = TABS[t]; $('#ppTitle').textContent = t === 'pa' ? 'BB84 · Part 4' : 'BB84 · Part 3';
 }
-document.querySelectorAll('#tabs button').forEach(b => { b.onclick = () => { setTab(+b.dataset.tab); b.blur(); }; });
+function setTab(t) {
+  t = ALIAS[t] || t; if (!TABS[t]) t = 'p1';
+  const c = document.body.classList, pp = t === 'ec' || t === 'pa';
+  c.toggle('pp-on', pp); c.toggle('bb-on', t === 'bb');
+  c.toggle('nc-on', t === 'nca' || t === 'ncb'); c.toggle('ncg-on', t === 'ncb');
+  markTab(t);
+  if ((t === 'p1' || t === 'p2') && window.BB84_3D) window.BB84_3D.setPart(t);
+  if (t === 'ec' && (S.stage === 'pa' || S.stage === 'padone')) reset(false);
+  if (t === 'pa' && S.stage !== 'pa' && S.stage !== 'padone') (async () => { if (S.stage !== 'ecdone') await runEC(true); if (S.stage === 'ecdone') runPA(); })();
+  document.dispatchEvent(new CustomEvent('bb84:tab', { detail: t }));
+}
+document.querySelectorAll('#tabs button').forEach(b => { b.onclick = () => { setTab(b.dataset.tab); b.blur(); }; });
 window.addEventListener('keydown', e => {
   if (!document.body.classList.contains('pp-on')) return;
   const tag = e.target.tagName; if (tag === 'INPUT' || tag === 'SELECT' || tag === 'BUTTON') return;
@@ -1862,9 +2307,9 @@ buildChart(); genKey();
 if (qs.has('qber')) S.e = Math.max(0, Math.min(QMAX, Math.round(+qs.get('qber')) || 0));
 $('#ppQr').value = S.e; showQ(); updateBudget(); reset(false);
 if (qs.has('ppspeed')) { S.speed = +qs.get('ppspeed') || 1; }
-if (qs.get('tab') === '2' || location.hash === '#part2') setTab(2);
-if (qs.get('tab') === '3') setTab(3);
-if (qs.get('tab') === '4') setTab(4);
+window.BB84_TABS = { set: setTab, get current() { return curTab; } };
+/* the first tab is selected once every part has loaded (the Lab and Cascade parts come after this one) */
+window.addEventListener('DOMContentLoaded', () => { if (qs.has('tab')) setTab(qs.get('tab')); else if (location.hash === '#part2') setTab('ec'); });
 /* URL parameters for demos & tests: ?tab=2 &qber=7 &seed=3 &stage=ec|ecdone|pa|padone &halt=n (freeze at the n-th animation step) */
 (async () => {
   const st = qs.get('stage'), halt = +qs.get('halt') || 0;
@@ -1877,6 +2322,869 @@ if (qs.get('tab') === '4') setTab(4);
 })();
 
 window.BB84_PP = { S, setQ, setAuto, stepNext, stepPrev, setTab, runEC, runPA, reset, secureLen, budget, blockSize, h2 };
+})();
+</script>
+<!-- =====================================================================
+     LAB — bulk runs, QBER estimation, information vs disturbance, bridge to
+     error correction.  One panel, three uses (window.BB84_LAB):
+       Part 1 / Part 2: docked on the right of the 3D bench (body.lab-open)
+       Breidbart page : full page (body.bb-on), with the polarisation compass
+     All numbers come from BB84_ENGINE; nothing here creates 3D objects.
+     ===================================================================== -->
+<style>
+:root{--labw:540px}
+#lab{position:fixed;top:0;right:0;bottom:0;width:var(--labw);z-index:25;display:none;flex-direction:column;
+  background:linear-gradient(180deg,#0b2244 0%,#071a33 100%);border-left:1px solid var(--line2);box-shadow:-12px 0 30px rgba(0,0,0,.35)}
+body.lab-open:not(.pp-on):not(.nc-on):not(.bb-on) #lab{display:flex}
+body.bb-on #lab{display:flex;left:0;width:auto;border-left:none;background:radial-gradient(1200px 600px at 70% -10%,#12305a 0%,transparent 60%),var(--bg)}
+#labHead{display:flex;align-items:center;gap:10px;padding:10px 14px 8px;flex:none}
+#labHead h2{margin:0;font-size:15px;font-weight:700;flex:1}
+#labHead h2 small{display:block;font-size:12px;font-weight:500;color:var(--muted)}
+#labHead .pplogo{display:none}
+body.bb-on #labHead{padding:10px 14px 4px}
+body.bb-on #labHead .pplogo{display:grid}
+body.bb-on #labClose{display:none}
+#labBody{flex:1;overflow:auto;padding:0 12px 14px;display:flex;flex-direction:column;gap:10px;scrollbar-width:thin;scrollbar-color:var(--line2) transparent}
+#labBody .col{display:flex;flex-direction:column;gap:10px;min-width:0}
+body.bb-on #labBody{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:start;padding-left:262px;gap:12px}
+#lab .card{backdrop-filter:none;padding:10px 12px}
+#lab h3{margin:0 0 7px;font-size:12px;letter-spacing:1.3px;color:var(--muted);font-weight:700;text-transform:uppercase;display:flex;gap:8px;align-items:baseline}
+#lab h3 span{color:var(--accent);letter-spacing:0;text-transform:none;font-weight:600}
+#lab p{margin:0 0 6px;font-size:12.5px;line-height:1.45;color:var(--muted)} #lab p b{color:var(--text)}
+#lab .note{font-size:11.5px;color:var(--faint);line-height:1.4;margin:6px 0 0}
+#lab .only-p1,#lab .only-p2,#lab .only-bb,#lab .not-bb{display:none}
+#lab[data-mode="p1"] .only-p1,#lab[data-mode="p2"] .only-p2,#lab[data-mode="bb"] .only-bb{display:block}
+#lab[data-mode="p1"] .not-bb,#lab[data-mode="p2"] .not-bb{display:block}
+#lab .seg{display:flex;gap:4px;flex-wrap:wrap}
+#lab .seg .btn.on.eve{background:var(--eve);color:#fff;border-color:var(--eve)}
+#lab input[type=range]{accent-color:var(--accent);flex:1;min-width:120px}
+#lab input[type=range].ev{accent-color:var(--eve)}
+#lab input[type=number],#lab input.seed{background:var(--panel3);border:1px solid var(--line2);color:var(--text);border-radius:8px;padding:5px 8px;font:inherit;font-size:12px;width:92px}
+#lab .big{font-family:var(--mono);font-weight:800;font-size:15px;color:var(--text);min-width:52px;text-align:right}
+#lab .lbl{font-size:12px;color:var(--muted)}
+#labProg{height:4px;border-radius:2px;background:var(--panel3);overflow:hidden;margin-top:8px;opacity:0;transition:opacity .2s}
+#labProg.on{opacity:1} #labProg i{display:block;height:100%;width:0;background:var(--accent)}
+/* funnel */
+.fun{display:grid;grid-template-columns:150px 1fr 118px;gap:5px 8px;align-items:center;font-size:12.5px}
+.fun .n{color:var(--muted)} .fun .v{font-family:var(--mono);font-weight:700;text-align:right;white-space:nowrap}
+.fun .v small{font-weight:500;color:var(--muted);margin-left:4px}
+.fun .bar{height:12px;border-radius:0 4px 4px 0;background:var(--panel3);position:relative;overflow:hidden}
+.fun .bar i{position:absolute;left:0;top:0;bottom:0;border-radius:0 4px 4px 0;background:var(--accent);transition:width .35s}
+.fun .bar i.sif{background:#5aa9ff} .fun .bar i.err{background:var(--bad)} .fun .bar i.tap{background:var(--eve)} .fun .bar i.key{background:var(--ok)}
+.fun .sep{grid-column:1/-1;border-top:1px dashed var(--line2);margin:2px 0;font-size:11px;color:var(--faint);padding-top:4px}
+#labEmpty{color:var(--faint);font-style:italic;font-size:12.5px}
+/* key strip */
+#labStrip{display:flex;flex-wrap:wrap;gap:1px;margin:6px 0 2px;min-height:15px}
+#labStrip span{width:8px;height:14px;border-radius:2px;background:#2c6fb0;transition:width .5s,margin .5s,opacity .4s,background .25s}
+#labStrip span.b1{background:#b3564c}
+#labStrip span.e{box-shadow:0 0 0 1.5px var(--bad) inset;background:var(--bad)}
+#labStrip.ph1 span.s,#labStrip.ph2 span.s{background:var(--basisX);box-shadow:none}
+#labStrip.ph2 span.s.e{background:#fff;box-shadow:0 0 0 2px var(--bad) inset}
+#labStrip.ph3 span.s{width:0;margin-left:-1px;opacity:0}
+.stripleg{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:var(--muted)}
+.stripleg u{text-decoration:none;display:inline-block;width:9px;height:11px;border-radius:2px;vertical-align:-1px;margin-right:4px}
+#labVerdict{display:flex;align-items:center;gap:10px;margin-top:8px;flex-wrap:wrap}
+.badge{font-weight:800;font-size:13px;letter-spacing:.6px;padding:5px 14px;border-radius:999px;border:1px solid var(--line2)}
+.badge.ok{color:var(--ok);border-color:var(--ok);background:rgba(61,220,151,.12)} .badge.bad{color:#fff;border-color:var(--bad);background:rgba(255,77,109,.38)}
+.badge.warn{color:var(--warn);border-color:var(--warn);background:rgba(255,179,71,.1);font-weight:700;font-size:12px}
+.kv{display:grid;grid-template-columns:1fr auto;gap:3px 12px;font-size:12.5px;color:var(--muted);margin-top:6px}
+.kv b{font-family:var(--mono);color:var(--text);text-align:right;white-space:nowrap}
+.kv .tot{border-top:1px solid var(--line2);padding-top:4px;color:var(--text);font-weight:700} .kv b.tot{font-size:15px;color:var(--ok)} .kv b.tot.zero{color:var(--bad)}
+#lab svg{display:block;width:100%;height:auto}
+#lab svg text{font-family:var(--font);font-size:11px;fill:var(--muted)}
+#lab svg text.t{fill:var(--text);font-weight:600} #lab svg text.m{font-family:var(--mono)}
+/* metric table */
+table.met{border-collapse:collapse;width:100%;font-size:12.5px}
+table.met th{font-weight:600;color:var(--faint);text-align:right;font-size:11px;padding:2px 6px;letter-spacing:.3px}
+table.met th:first-child,table.met td:first-child{text-align:left;color:var(--muted);padding-left:0}
+table.met td{padding:3px 6px;text-align:right;font-family:var(--mono);font-weight:700;border-top:1px solid var(--line)}
+table.met td:first-child{font-family:var(--font);font-weight:500}
+table.met td small{font-family:var(--font);font-weight:500;color:var(--faint);display:block;font-size:11px}
+table.met td.dim{color:var(--faint);font-weight:500}
+.twobars{display:grid;grid-template-columns:118px 1fr 64px;gap:6px 8px;align-items:center;font-size:12px;color:var(--muted);margin:8px 0 2px}
+.twobars .bar{height:14px;background:var(--panel3);border-radius:0 4px 4px 0;position:relative}
+.twobars .bar i{position:absolute;left:0;top:0;bottom:0;border-radius:0 4px 4px 0;transition:width .25s}
+.twobars .bar i.q{background:var(--bad)} .twobars .bar i.e{background:var(--eve)}
+.twobars .bar em{position:absolute;top:-3px;bottom:-3px;width:2px;background:#fff;border-radius:1px}
+.twobars b{font-family:var(--mono);color:var(--text);text-align:right}
+#labGraphWrap{position:relative}
+#labTip{position:absolute;pointer-events:none;display:none;background:rgba(6,19,37,.95);border:1px solid var(--line2);border-radius:8px;padding:6px 9px;font-size:11.5px;line-height:1.5;white-space:nowrap;z-index:3}
+#labTip b{font-family:var(--mono);color:var(--text)} #labTip i{display:inline-block;width:14px;height:0;border-top:2px solid;vertical-align:middle;margin-right:6px}
+.thr{display:grid;grid-template-columns:auto 1fr;gap:4px 10px;font-size:12px;color:var(--muted);margin-top:8px;line-height:1.4}
+.thr b{font-family:var(--mono);color:var(--text);white-space:nowrap} .thr .use{color:var(--text)}
+#labGo{width:100%;margin-top:10px;font-size:14px;padding:10px 16px;border-radius:999px;border:2px solid var(--accent);background:rgba(39,211,232,.92);color:#061325;font-weight:800;letter-spacing:.5px}
+#labGo:disabled{background:var(--panel3);border-color:var(--line2);color:var(--muted)}
+#labGo.warn{background:transparent;color:var(--warn);border-color:var(--warn)}
+@media (max-width:1100px){ :root{--labw:100vw} body.bb-on #labBody{grid-template-columns:1fr;padding-left:12px;padding-top:230px} }
+</style>
+
+<div id="lab" data-mode="p1">
+  <div id="labHead">
+    <div class="pplogo">IonQ</div>
+    <h2><span id="labTitle">Lab</span><small id="labSub"></small></h2>
+    <button class="btn sm" id="labClose" title="Close the Lab panel">✕</button>
+  </div>
+  <div id="labBody">
+    <div class="col">
+      <div class="card only-bb" id="labGeo">
+        <h3>Polarisation geometry <span id="geoTheta"></span></h3>
+        <div style="display:grid;grid-template-columns:220px 1fr;gap:14px;align-items:center">
+          <svg id="geoSvg" viewBox="0 0 220 220"></svg>
+          <div>
+            <p>Alice's four states are blue (<b>bit 0</b>: V, D) and coral (<b>bit 1</b>: H, A). The pink cross is the basis <b>Eve</b> measures in.</p>
+            <p>At <b>0°</b> she uses the + basis, at <b>45°</b> the × basis. At <b>22.5°</b> — the <b>Breidbart basis</b> — her axes sit exactly half-way between the two states that mean the same bit, so she never needs to know which basis Alice used.</p>
+            <div class="row" style="margin-top:6px"><span class="lbl">Eve's basis</span><input type="range" class="ev" id="geoR" min="0" max="45" step="0.5" value="22.5"><span class="big" id="geoV">22.5°</span></div>
+            <div class="seg" style="margin-top:6px"><button class="btn sm" data-th="0">0° · + basis</button><button class="btn sm" data-th="22.5">22.5° · Breidbart</button><button class="btn sm" data-th="45">45° · × basis</button></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" id="labRun">
+        <h3>1 · Send photons <span id="labAtk"></span></h3>
+        <div class="only-p1"><div class="seg" id="labEve"><button class="btn sm" data-eve="0">No Eve</button><button class="btn sm eve" data-eve="1">Eve intercepts every photon</button></div></div>
+        <div class="only-p2"><div class="row"><span class="lbl" style="color:var(--eve);font-weight:600">Eve taps</span><input type="range" class="ev" id="labF" min="0" max="100" step="1" value="30"><span class="big" id="labFv">30 %</span></div>
+          <p class="note" style="margin:4px 0 0">Model: the coupler diverts each photon to Eve with this probability. She measures it in a random basis and re-sends a fresh photon, so Bob always receives one. (A purely passive tap on single photons would only cause loss — no errors and no information.)</p></div>
+        <div class="only-bb"><p style="margin:0">Eve intercepts <b>every</b> photon, measures it in the basis shown above and re-sends what she found. The same photons are also run against the standard attack (random + or × basis) for comparison.</p></div>
+        <div class="row" style="margin-top:9px">
+          <button class="btn sm primary" data-n="100">Send 100</button><button class="btn sm primary" data-n="1000">Send 1 000</button>
+          <button class="btn sm" data-n="10000">10 000</button><button class="btn sm" data-n="100000">100 000</button>
+          <input type="number" id="labN" min="10" max="200000" step="10" placeholder="custom N" title="Any number of photons from 10 to 200 000"><button class="btn sm" id="labNgo">Send</button>
+        </div>
+        <div class="row" style="margin-top:7px"><span class="lbl">Seed</span><input class="seed" id="labSeed" placeholder="random" title="Leave empty for a new random seed each run, or type a number to repeat a run exactly"><span class="lbl" id="labSeedUsed"></span></div>
+        <div id="labProg"><i></i></div>
+      </div>
+
+      <div class="card" id="labRes">
+        <h3>2 · What came through <span id="labResN"></span></h3>
+        <div id="labEmpty">Nothing sent yet — press a Send button. No photon is animated in a bulk run; the result appears at once.</div>
+        <div class="fun" id="labFun"></div>
+      </div>
+
+      <div class="card only-bb" id="labCmp">
+        <h3>Same errors, different knowledge</h3>
+        <table class="met" id="cmpTbl"></table>
+        <p class="note" id="cmpNote"></p>
+      </div>
+    </div>
+
+    <div class="col">
+      <div class="card" id="labEst">
+        <h3>3 · QBER estimation <span id="labEstN"></span></h3>
+        <p>Alice and Bob cannot see the red bits. They <b>reveal a random sample</b> of the key over the public channel, count the disagreements, and <b>throw the sample away</b>.</p>
+        <div class="row"><span class="lbl">Sample</span><input type="range" id="labFrac" min="5" max="50" step="1" value="20"><span class="big" id="labFracV">20 %</span><button class="btn sm primary" id="labEstGo" disabled>Estimate QBER ▶</button></div>
+        <div id="labStrip"></div>
+        <div class="stripleg"><span><u style="background:#2c6fb0"></u>0</span><span><u style="background:#b3564c"></u>1</span><span><u style="background:var(--bad)"></u>wrong (only we can see)</span><span><u style="background:var(--basisX)"></u>sampled</span><span id="labStripN"></span></div>
+        <div id="labEstOut" style="display:none">
+          <svg id="labGauge" viewBox="0 0 500 92" style="margin-top:8px"></svg>
+          <div id="labVerdict"></div>
+          <div class="kv" id="labEstKv"></div>
+        </div>
+      </div>
+
+      <div class="card only-p2" id="labInfo">
+        <h3>Information versus disturbance</h3>
+        <div class="twobars">
+          <span>Errors (QBER)</span><div class="bar"><i class="q" id="tbQ"></i><em id="tbQm" style="display:none"></em></div><b id="tbQv"></b>
+          <span>Eve's information</span><div class="bar"><i class="e" id="tbE"></i><em id="tbEm" style="display:none"></em></div><b id="tbEv"></b>
+        </div>
+        <p class="note" style="margin:0 0 8px">Both bars grow together with the tap: Eve cannot learn anything without causing errors. Bars: expected for this tap · white tick: measured in the last run.</p>
+        <table class="met" id="infoTbl"></table>
+        <div id="labGraphWrap"><svg id="labGraph" viewBox="0 0 560 300" style="margin-top:10px"></svg><div id="labTip"></div></div>
+        <div class="thr">
+          <b>17.1 %</b><span>where <i>this</i> Eve (intercept-resend) would know as much as Bob.</span>
+          <b>14.6 %</b><span>the same crossing for the best attack on one photon at a time. A key is possible only while Bob knows more than Eve (Csiszár–Körner).</span>
+          <b>11.0 %</b><span class="use">limit against <i>any</i> attack with one-way post-processing: 1 − 2h(Q) = 0 (Shor–Preskill). <b style="font-family:var(--font)">This demo aborts here</b>: Alice and Bob see only the QBER, never which attack caused it, so they must assume the strongest one.</span>
+        </div>
+        <p class="note">Dashed curves are theory only — those attacks are not simulated here.</p>
+      </div>
+
+      <div class="card" id="labNext">
+        <h3>4 · From here to the secret key</h3>
+        <div id="nextEmpty" class="note" style="margin:0">Estimate the QBER first.</div>
+        <div id="nextBody" style="display:none">
+          <p style="font-family:var(--mono);color:var(--text);font-size:12px;margin-bottom:2px">final ≈ n − leak<sub>EC</sub> − n·h(Q̂) − margin</p>
+          <div class="kv" id="nextKv"></div>
+          <p class="note" id="nextNote"></p>
+          <div class="only-p2"><svg id="nextCurve" viewBox="0 0 500 150" style="margin-top:8px"></svg></div>
+          <button id="labGo">Continue to error correction ▶</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+'use strict';
+const $ = s => document.querySelector(s), $$ = s => document.querySelectorAll(s);
+const E = window.BB84_ENGINE, LINK = window.BB84_LINK, qs = new URLSearchParams(location.search);
+const lab = $('#lab'), bench = () => window.BB84_3D;
+const F_CASC = 1.17;            // typical Cascade efficiency (leak / n·h(Q)), used only for the forecast; Part 3 counts the real leak
+const SHOW = 240;               // key bits drawn in the strip
+const st = { mode: 'p1', eve: false, f: .3, theta: 22.5, frac: .2, runs: {}, busy: false, anim: 0 };
+const pct = (x, d = 1) => (100 * x).toFixed(d) + ' %';
+const num = n => Math.round(n).toLocaleString('en-US').replace(/,/g, ' ');
+const bits = (x, d = 3) => x.toFixed(d);
+const cur = () => st.runs[st.mode];
+const attackFor = m => m === 'bb' ? { kind: 'angle', f: 1, theta: st.theta } : m === 'p2' ? { kind: 'ir', f: st.f } : st.eve ? { kind: 'ir', f: 1 } : { kind: 'none' };
+const TITLE = { p1: ['Lab · Part 1', 'bulk run and QBER estimation'], p2: ['Lab · Part 2', 'how much does a partial Eve learn — and what does it cost her?'], bb: ['Extra · the Breidbart attack', 'Eve measures half-way between the two BB84 bases'] };
+
+/* ---------- open / close / mode ---------- */
+function setOpen(on) {
+  document.body.classList.toggle('lab-open', !!on);
+  $('#labToggle').textContent = on ? 'Lab ◂' : 'Lab ▸'; $('#labToggle').classList.toggle('on', !!on);
+  if (bench()) bench().resize();
+}
+function setMode(m) {
+  st.mode = m; lab.dataset.mode = m;
+  $('#labTitle').textContent = TITLE[m][0]; $('#labSub').textContent = TITLE[m][1];
+  syncFromBench(); render();
+}
+function syncFromBench() {
+  const b = bench(); if (!b) return;
+  st.eve = b.G.eveWanted; st.f = b.G.tapF;
+}
+
+/* ---------- run ---------- */
+async function send(N) {
+  if (st.busy) return;
+  N = Math.max(10, Math.min(200000, Math.round(+N) || 0));
+  const txt = $('#labSeed').value.trim(), seed = txt ? ((parseInt(txt, 10) >>> 0) || 1) : E.randomSeed();
+  const atk = attackFor(st.mode), mode = st.mode, prog = $('#labProg');
+  st.busy = true; st.anim++;
+  let rec;
+  if (N > 50000) { prog.classList.add('on'); rec = await E.runAsync(N, atk, seed, p => { prog.firstElementChild.style.width = 100 * p + '%'; }); prog.classList.remove('on'); prog.firstElementChild.style.width = 0; }
+  else rec = E.run(N, atk, seed);
+  const run = { mode, N, seed, atk, sum: E.summarize(rec), th: E.theory(atk), est: null, phase: 0 };
+  if (mode === 'bb') { const ref = { kind: 'ir', f: 1 }; run.ref = E.summarize(E.run(N, ref, seed)); run.refTh = E.theory(ref); }
+  st.runs[mode] = run; st.busy = false;
+  render();
+}
+function estimate(animate) {
+  const run = cur(); if (!run || !run.sum.n) return;
+  run.est = E.sampleQBER(run.sum.keyA, run.sum.keyB, st.frac, E.rng((run.seed ^ 0x9E3779B9) >>> 0));
+  const tok = ++st.anim;
+  if (!animate) { run.phase = 3; render(); return; }
+  run.phase = 1; render();
+  const step = (ph, ms) => new Promise(r => setTimeout(() => { if (tok === st.anim) { run.phase = ph; render(); } r(); }, ms));
+  step(2, 800).then(() => step(3, 1000));
+}
+
+/* ---------- rendering ---------- */
+function renderControls() {
+  $$('#labEve button').forEach(b => b.classList.toggle('on', (b.dataset.eve === '1') === st.eve));
+  $('#labF').value = Math.round(st.f * 100); $('#labFv').textContent = Math.round(st.f * 100) + ' %';
+  $('#labFrac').value = Math.round(st.frac * 100); $('#labFracV').textContent = Math.round(st.frac * 100) + ' %';
+  $('#geoR').value = st.theta; $('#geoV').textContent = st.theta + '°';
+  $$('#labGeo [data-th]').forEach(b => b.classList.toggle('on', +b.dataset.th === st.theta));
+  const a = attackFor(st.mode);
+  $('#labAtk').textContent = a.kind === 'none' ? 'no eavesdropper' : a.kind === 'angle' ? 'Eve measures every photon at ' + st.theta + '°' : a.f >= 1 ? 'Eve measures every photon' : 'Eve measures ' + Math.round(a.f * 100) + ' % of the photons';
+}
+function sameAttack(run) { const a = attackFor(st.mode), b = run.atk; return a.kind === b.kind && (a.kind === 'none' || (a.f === b.f && (a.kind !== 'angle' || a.theta === b.theta))); }
+function renderRes() {
+  const run = cur(), fun = $('#labFun');
+  $('#labEmpty').style.display = run ? 'none' : ''; fun.style.display = run ? '' : 'none';
+  $('#labSeedUsed').textContent = run ? 'last run: seed ' + run.seed : '';
+  if (!run) { $('#labResN').textContent = ''; return; }
+  const s = run.sum, w = v => (100 * v / s.N).toFixed(2) + '%';
+  $('#labResN').textContent = num(s.N) + ' photons' + (sameAttack(run) ? '' : ' · settings changed since this run');
+  let h = `<span class="n">Photons sent</span><div class="bar"><i style="width:100%"></i></div><span class="v">${num(s.N)}</span>
+    <span class="n">Bases matched → sifted key</span><div class="bar"><i class="sif" style="width:${w(s.n)}"></i></div><span class="v">${num(s.n)}<small>${pct(s.n / s.N)}</small></span>`;
+  if (run.est && run.phase >= 3) h += `<span class="n">Key left after the sample</span><div class="bar"><i class="key" style="width:${w(run.est.remA.length)}"></i></div><span class="v">${num(run.est.remA.length)}</span>`;
+  h += `<div class="sep">Visible to us only — Alice and Bob do not know these numbers:</div>`;
+  if (run.atk.kind !== 'none') h += `<span class="n">Photons Eve measured</span><div class="bar"><i class="tap" style="width:${w(s.tapAll)}"></i></div><span class="v">${num(s.tapAll)}<small>${pct(s.tapAll / s.N)}</small></span>`;
+  h += `<span class="n">Wrong bits in the sifted key</span><div class="bar"><i class="err" style="width:${w(s.errors)}"></i></div><span class="v">${num(s.errors)}<small>${pct(s.qber, 2)}</small></span>`;
+  fun.innerHTML = h;
+}
+function renderEst() {
+  const run = cur(), strip = $('#labStrip'), out = $('#labEstOut');
+  $('#labEstGo').disabled = !run || !run.sum.n;
+  if (!run) { strip.innerHTML = ''; strip.className = ''; out.style.display = 'none'; $('#labStripN').textContent = ''; $('#labEstN').textContent = ''; return; }
+  const s = run.sum, n = Math.min(SHOW, s.n), q = run.est;
+  if (strip.dataset.id !== run.seed + ':' + run.N + ':' + run.mode + ':' + (q ? q.k : 0) || strip.children.length !== n) {
+    const picked = new Uint8Array(s.n); if (q) for (const i of q.idx) picked[i] = 1;
+    let h = ''; for (let i = 0; i < n; i++) h += '<span class="b' + s.keyB[i] + (s.keyA[i] !== s.keyB[i] ? ' e' : '') + (picked[i] ? ' s' : '') + '"></span>';
+    strip.innerHTML = h; strip.dataset.id = run.seed + ':' + run.N + ':' + run.mode + ':' + (q ? q.k : 0);
+  }
+  strip.className = q && run.phase ? 'ph' + run.phase : '';
+  $('#labStripN').textContent = s.n > SHOW ? 'first ' + SHOW + ' of ' + num(s.n) + ' key bits shown' : num(s.n) + ' key bits';
+  $('#labEstN').textContent = q ? 'sample of ' + num(q.k) + ' bits' : '';
+  const done = q && run.phase >= 3; out.style.display = done ? '' : 'none';
+  if (!done) return;
+  drawGauge(q, s.qber);
+  const lim = pct(E.THRESHOLD, 0);
+  $('#labVerdict').innerHTML = (q.verdict === 'abort' ? `<span class="badge bad">✗ ABORT</span><span class="lbl">estimate is above the ${lim} limit — the key is thrown away</span>` : `<span class="badge ok">✓ PROCEED</span><span class="lbl">estimate is below the ${lim} limit</span>`)
+    + (q.inconclusive ? `<span class="badge warn">⚠ inconclusive: the interval straddles ${lim} — a larger sample is needed</span>` : '');
+  $('#labEstKv').innerHTML = `<span>Sample revealed and discarded</span><b>${num(q.k)} bits</b>
+    <span>Disagreements in the sample</span><b>${num(q.e)}</b>
+    <span>Estimated QBER (Q̂ = errors / sample)</span><b>${pct(q.qHat, 2)}</b>
+    <span>95 % confidence interval (Wilson)</span><b>${pct(q.ci[0], 1)} – ${pct(q.ci[1], 1)}</b>
+    <span>Key length: before → after the sample</span><b>${num(q.n)} → ${num(q.remA.length)} bits</b>`;
+}
+const svg = (tag, a, txt) => '<' + tag + Object.entries(a).map(([k, v]) => ' ' + k + '="' + v + '"').join('') + (txt === undefined ? '/>' : '>' + txt + '</' + tag + '>');
+function drawGauge(q, trueQ) {
+  const max = Math.min(1, Math.max(.3, Math.ceil((q.ci[1] + .02) * 10) / 10)), X = v => 20 + Math.min(v, max) / max * 460, y = 46;
+  let s = svg('rect', { x: X(0), y: y - 5, width: X(E.THRESHOLD) - X(0), height: 10, fill: 'rgba(61,220,151,.16)' }) + svg('rect', { x: X(E.THRESHOLD), y: y - 5, width: X(max) - X(E.THRESHOLD), height: 10, fill: 'rgba(255,77,109,.16)' });
+  for (let v = 0; v <= max + 1e-9; v += max > .5 ? .2 : .1) s += svg('line', { x1: X(v), x2: X(v), y1: y + 5, y2: y + 9, stroke: '#5d7398' }) + svg('text', { x: X(v), y: y + 21, 'text-anchor': 'middle', class: 'm' }, Math.round(v * 100) + ' %');
+  s += svg('line', { x1: X(E.THRESHOLD), x2: X(E.THRESHOLD), y1: 12, y2: y + 9, stroke: '#ff4d6d', 'stroke-dasharray': '4 3', 'stroke-width': 1.5 }) + svg('text', { x: X(E.THRESHOLD) + 5, y: 12, class: 't' }, 'limit 11 %');
+  s += svg('line', { x1: X(q.ci[0]), x2: X(q.ci[1]), y1: y, y2: y, stroke: '#e8f1ff', 'stroke-width': 2.5 });
+  for (const v of q.ci) s += svg('line', { x1: X(v), x2: X(v), y1: y - 8, y2: y + 8, stroke: '#e8f1ff', 'stroke-width': 2.5 });
+  s += svg('circle', { cx: X(q.qHat), cy: y, r: 6.5, fill: '#27d3e8', stroke: '#061325', 'stroke-width': 2 });
+  s += svg('text', { x: Math.max(60, Math.min(440, X(q.qHat))), y: y - 15, 'text-anchor': 'middle', class: 't' }, 'estimate ' + pct(q.qHat, 1));
+  s += svg('path', { d: `M${X(trueQ)} ${y + 28} l-5 9 h10 z`, fill: '#ff4d6d' }) + svg('text', { x: Math.max(150, Math.min(350, X(trueQ))), y: y + 46, 'text-anchor': 'middle' }, 'true value ' + pct(trueQ, 1) + ' (hidden from Alice and Bob)');
+  $('#labGauge').innerHTML = s;
+}
+
+/* ----- Part 2: information versus disturbance ----- */
+const G = { x0: 46, x1: 372, y0: 262, y1: 16, qmax: .25 };
+const GX = q => G.x0 + q / G.qmax * (G.x1 - G.x0), GY = v => G.y0 - v * (G.y0 - G.y1);
+const CURVES = [
+  { id: 'ab', fn: E.info.IAB, col: '#27d3e8', dash: '', name: 'Bob · I(A:B) = 1 − h(Q)', end: 'Bob  I(A:B)' },
+  { id: 'ir', fn: E.info.IAE_ir, col: '#ff5c8a', dash: '', name: 'Eve · this attack (intercept-resend), 2Q', end: 'Eve · this attack' },
+  { id: 'op', fn: E.info.IAE_opt, col: '#ffd166', dash: '7 4', name: 'Eve · best individual attack (theory)', end: 'Eve · best 1-photon attack' },
+  { id: 'bd', fn: E.info.IE_bound, col: '#cdbbff', dash: '2 4', name: 'Eve · any attack, worst case h(Q) (theory)', end: 'Eve · any attack  h(Q)' },
+];
+function drawGraph() {
+  let s = '';
+  for (const v of [0, .25, .5, .75, 1]) s += svg('line', { x1: G.x0, x2: G.x1, y1: GY(v), y2: GY(v), stroke: '#1f3b63', 'stroke-dasharray': v ? '2 4' : '' }) + svg('text', { x: G.x0 - 6, y: GY(v) + 4, 'text-anchor': 'end', class: 'm' }, v);
+  for (const q of [0, .05, .1, .15, .2, .25]) s += svg('text', { x: GX(q), y: G.y0 + 16, 'text-anchor': 'middle', class: 'm' }, Math.round(q * 100));
+  s += svg('text', { x: (G.x0 + G.x1) / 2, y: G.y0 + 33, 'text-anchor': 'middle' }, 'QBER (%)') + svg('text', { x: 8, y: 11 }, 'information per sifted bit (bits)');
+  s += svg('line', { x1: G.x0, x2: G.x0, y1: G.y1, y2: G.y0, stroke: '#2b4f80' });
+  const ends = [];
+  for (const c of CURVES) {
+    let pts = ''; for (let i = 0; i <= 100; i++) { const q = G.qmax * i / 100; pts += GX(q).toFixed(1) + ',' + GY(c.fn(q)).toFixed(1) + ' '; }
+    s += svg('polyline', { points: pts, fill: 'none', stroke: c.col, 'stroke-width': 2, 'stroke-dasharray': c.dash, 'stroke-linejoin': 'round' });
+    ends.push({ c, y: GY(c.fn(G.qmax)) });
+  }
+  ends.sort((a, b) => a.y - b.y); for (let i = 1; i < ends.length; i++) if (ends[i].y - ends[i - 1].y < 14) ends[i].y = ends[i - 1].y + 14;
+  for (const e of ends) s += svg('line', { x1: G.x1 + 4, x2: G.x1 + 16, y1: e.y, y2: e.y, stroke: e.c.col, 'stroke-width': 2, 'stroke-dasharray': e.c.dash }) + svg('text', { x: G.x1 + 20, y: e.y + 4, class: 't' }, e.c.end);
+  const X = E.crossings, marks = [[X.general, '11.0 %', -14], [X.individual, '14.6 %', -14], [X.ir, '17.1 %', -14]];
+  for (const [q, lbl] of marks) {
+    const y = GY(E.info.IAB(q));
+    s += svg('line', { x1: GX(q), x2: GX(q), y1: y, y2: G.y0, stroke: '#5d7398', 'stroke-dasharray': '2 3' });
+    s += svg('circle', { cx: GX(q), cy: y, r: 4.5, fill: '#061325', stroke: '#e8f1ff', 'stroke-width': 2 });
+    s += svg('text', { x: GX(q) + 7, y: y - 8, class: 't m' }, lbl);
+  }
+  s += '<g id="gOp"></g>' + svg('line', { id: 'gHair', x1: 0, x2: 0, y1: G.y1, y2: G.y0, stroke: '#8fa6c8', 'stroke-width': 1, visibility: 'hidden' });
+  s += svg('rect', { id: 'gHit', x: G.x0, y: G.y1, width: G.x1 - G.x0, height: G.y0 - G.y1, fill: 'transparent' });
+  $('#labGraph').innerHTML = s;
+  const hit = $('#gHit'), tip = $('#labTip'), hair = $('#gHair'), wrap = $('#labGraphWrap');
+  hit.addEventListener('mousemove', ev => {
+    const r = $('#labGraph').getBoundingClientRect(), k = r.width / 560, q = Math.max(0, Math.min(G.qmax, ((ev.clientX - r.left) / k - G.x0) / (G.x1 - G.x0) * G.qmax));
+    hair.setAttribute('x1', GX(q)); hair.setAttribute('x2', GX(q)); hair.setAttribute('visibility', 'visible');
+    tip.innerHTML = 'QBER <b>' + pct(q, 1) + '</b><br>' + CURVES.map(c => '<i style="border-color:' + c.col + (c.dash ? ';border-top-style:dashed' : '') + '"></i>' + c.end + ' <b>' + bits(c.fn(q)) + '</b>').join('<br>');
+    tip.style.display = 'block';
+    const wr = wrap.getBoundingClientRect(); let x = ev.clientX - wr.left + 14; if (x + tip.offsetWidth > wr.width) x = ev.clientX - wr.left - tip.offsetWidth - 14;
+    tip.style.left = x + 'px'; tip.style.top = Math.max(0, ev.clientY - wr.top - 30) + 'px';
+  });
+  hit.addEventListener('mouseleave', () => { tip.style.display = 'none'; hair.setAttribute('visibility', 'hidden'); });
+}
+function renderInfo() {
+  if (st.mode !== 'p2') return;
+  const th = E.theory({ kind: 'ir', f: st.f }), run = cur(), s = run && run.sum, q = run && run.est && run.phase >= 3 ? run.est : null;
+  $('#tbQ').style.width = 100 * th.qber / .25 + '%'; $('#tbE').style.width = 100 * th.IAE / .5 + '%';
+  $('#tbQv').textContent = pct(th.qber, 1); $('#tbEv').textContent = bits(th.IAE, 2) + ' bit';
+  for (const [id, v, max] of [['#tbQm', s && s.qber, .25], ['#tbEm', s && s.IAE, .5]]) { const m = $(id); m.style.display = s ? '' : 'none'; if (s) m.style.left = 'calc(' + Math.min(100, 100 * v / max) + '% - 1px)'; }
+  const row = (name, sub, exp, meas) => `<tr><td>${name}<small>${sub}</small></td><td>${exp}</td><td class="${meas === null ? 'dim' : ''}">${meas === null ? '—' : meas}</td></tr>`;
+  $('#infoTbl').innerHTML = `<tr><th></th><th>expected for this tap</th><th>${s ? 'measured, ' + num(s.N) + ' photons' : 'measured (send photons)'}</th></tr>`
+    + row('Photons Eve measures', 'f', pct(st.f, 0), s ? pct(s.tapAll / s.N, 1) : null)
+    + row('Errors in the sifted key', 'QBER = f / 4', pct(th.qber, 2), s ? pct(s.qber, 2) : null)
+    + row('Eve\'s information I(A:E)', 'f / 2 bit per key bit', bits(th.IAE), s ? bits(s.IAE) : null)
+    + row('Bob\'s information I(A:B)', '1 − h(QBER)', bits(th.IAB), s ? bits(s.IAB) : null)
+    + row('Bob\'s lead over this Eve', 'I(A:B) − I(A:E)', bits(th.IAB - th.IAE), s ? bits(s.IAB - s.IAE) : null);
+  if (!$('#gOp')) drawGraph();
+  let g = svg('circle', { cx: GX(th.qber), cy: GY(th.IAE), r: 6, fill: 'none', stroke: '#ff5c8a', 'stroke-width': 2.5 }) + svg('circle', { cx: GX(th.qber), cy: GY(th.IAB), r: 6, fill: 'none', stroke: '#27d3e8', 'stroke-width': 2.5 })
+    + svg('line', { x1: GX(th.qber), x2: GX(th.qber), y1: GY(th.IAE), y2: GY(th.IAB), stroke: '#8fa6c8', 'stroke-dasharray': '3 3' });
+  if (s && sameAttack(run)) {
+    const x = q ? q.qHat : s.qber;
+    if (q) g += svg('line', { x1: GX(Math.min(G.qmax, q.ci[0])), x2: GX(Math.min(G.qmax, q.ci[1])), y1: GY(s.IAE), y2: GY(s.IAE), stroke: '#e8f1ff', 'stroke-width': 2 });
+    g += svg('circle', { cx: GX(Math.min(G.qmax, x)), cy: GY(s.IAE), r: 4.5, fill: '#ff5c8a', stroke: '#061325', 'stroke-width': 2 });
+    g += svg('text', { x: GX(Math.min(G.qmax, x)) + 8, y: GY(s.IAE) + 16, class: 't' }, q ? 'this run (QBER as estimated)' : 'this run');
+  }
+  $('#gOp').innerHTML = g;
+}
+
+/* ----- Breidbart page ----- */
+function drawGeo() {
+  const c = 110, R = 86, P = (deg, r) => [c + r * Math.cos(deg * Math.PI / 180), c - r * Math.sin(deg * Math.PI / 180)];
+  let s = svg('circle', { cx: c, cy: c, r: R, fill: '#0b1f3d', stroke: '#2b4f80' });
+  const ax0 = 90 - st.theta;
+  for (const [a, bit] of [[ax0, 0], [ax0 + 90, 1]]) { const p = P(a, R + 6), m = P(a + 180, R + 6); s += svg('line', { x1: p[0], y1: p[1], x2: m[0], y2: m[1], stroke: '#ff5c8a', 'stroke-width': 5, 'stroke-linecap': 'round', opacity: .55 }); const t = P(a, R + 17); s += svg('text', { x: t[0], y: t[1] + 4, 'text-anchor': 'middle', class: 't', style: 'fill:#ff5c8a' }, 'Eve ' + bit); }
+  for (const [name, a, bit] of [['V', 90, 0], ['H', 0, 1], ['D', 45, 0], ['A', 135, 1]]) {
+    const p = P(a, R - 16), m = P(a + 180, R - 16), col = bit ? '#ff7b6b' : '#4fb3ff', t = P(a + 180, R - 4);
+    s += svg('line', { x1: p[0], y1: p[1], x2: m[0], y2: m[1], stroke: col, 'stroke-width': 2.5, 'stroke-linecap': 'round' });
+    s += svg('circle', { cx: t[0], cy: t[1], r: 9, fill: '#061325', stroke: col, 'stroke-width': 1.5 }) + svg('text', { x: t[0], y: t[1] + 4, 'text-anchor': 'middle', class: 't' }, name);
+  }
+  $('#geoSvg').innerHTML = s;
+  $('#geoTheta').textContent = st.theta === 22.5 ? 'Breidbart basis' : st.theta === 0 ? 'the + basis' : st.theta === 45 ? 'the × basis' : 'rotated ' + st.theta + '°';
+}
+function renderCmp() {
+  if (st.mode !== 'bb') return;
+  drawGeo();
+  const a = { kind: 'angle', f: 1, theta: st.theta }, th = E.theory(a), ref = E.theory({ kind: 'ir', f: 1 }), run = cur(), ok = run && sameAttack(run), s = ok ? run.sum : null, r = ok ? run.ref : null;
+  const cell = (t, m) => '<td>' + t + (m === null ? '' : '<small>measured ' + m + '</small>') + '</td>';
+  const row = (name, tr, mr, tt, mt) => '<tr><td>' + name + '</td>' + cell(tr, mr) + cell(tt, mt) + '</tr>';
+  $('#cmpTbl').innerHTML = '<tr><th></th><th>standard attack<br>random + or × basis</th><th>this basis (' + st.theta + '°' + (st.theta === 22.5 ? ', Breidbart' : '') + ')</th></tr>'
+    + row('Errors at Bob (QBER)', pct(ref.qber, 1), r ? pct(r.qber, 2) : null, pct(th.qber, 1), s ? pct(s.qber, 2) : null)
+    + row('… when Alice used +', pct(ref.qB[0], 1), r ? pct(r.qB[0], 2) : null, pct(th.qB[0], 1), s ? pct(s.qB[0], 2) : null)
+    + row('… when Alice used ×', pct(ref.qB[1], 1), r ? pct(r.qB[1], 2) : null, pct(th.qB[1], 1), s ? pct(s.qB[1], 2) : null)
+    + row('Eve guesses a bit correctly', pct(ref.eveGuess, 1), r ? pct(r.eveGuess, 2) : null, pct(th.eveGuess, 1), s ? pct(s.eveGuess, 2) : null)
+    + row('Eve\'s information I(A:E)', bits(ref.IAE) + ' bit', r ? bits(r.IAE) : null, bits(th.IAE) + ' bit', s ? bits(s.IAE) : null);
+  $('#cmpNote').innerHTML = (st.theta === 22.5
+      ? 'In the Breidbart basis Eve is right about <b>85 %</b> of the bits instead of 75 %, and she no longer needs the basis announcement — but every guess is a little uncertain, so in Shannon terms she holds <b>less</b> information (0.40 instead of 0.50 bit). '
+      : 'Turning the basis moves the errors between Alice\'s two bases and changes what Eve learns. ')
+    + 'What does not change, at any angle: she causes <b>25 % errors</b>. Eve can choose <i>what</i> she learns, not <i>whether</i> she is seen.'
+    + '<br>Not simulated here: the optimal attack on single photons (Fuchs et al. 1997) reaches the same 0.40 bit at only 14.6 % QBER — still far above what a link without Eve shows, and still above the 11 % limit.';
+}
+
+/* ----- bridge to error correction ----- */
+function forecast(n, k, q) {
+  const leak = Math.round(F_CASC * n * E.h2(q)), kl = E.keyLength({ n, q, leak }), fin = E.keyLengthFinite({ n, k, q, leak });
+  return { leak, kl, fin };
+}
+function drawCurve() {
+  const X = f => 40 + f * 440, Y = v => 118 - v * 96, r1 = f => Math.max(0, 1 - (1 + F_CASC) * E.h2(f / 4)), r0 = f => Math.max(0, 1 - 2 * E.h2(f / 4));
+  let s = svg('line', { x1: 40, x2: 480, y1: Y(0), y2: Y(0), stroke: '#2b4f80' }) + svg('line', { x1: 40, x2: 40, y1: Y(1), y2: Y(0), stroke: '#2b4f80' });
+  for (const f of [0, .25, .5, .75, 1]) s += svg('text', { x: X(f), y: 133, 'text-anchor': 'middle', class: 'm' }, Math.round(f * 100));
+  for (const v of [0, .5, 1]) s += svg('text', { x: 34, y: Y(v) + 4, 'text-anchor': 'end', class: 'm' }, Math.round(v * 100));
+  s += svg('text', { x: 260, y: 147, 'text-anchor': 'middle' }, 'photons Eve taps (%)') + svg('text', { x: 6, y: 10 }, 'secret key left (% of the sifted key), large blocks');
+  const line = (fn, col, dash) => { let p = ''; for (let i = 0; i <= 200; i++) p += X(i / 200).toFixed(1) + ',' + Y(fn(i / 200)).toFixed(1) + ' '; return svg('polyline', { points: p, fill: 'none', stroke: col, 'stroke-width': 2, 'stroke-dasharray': dash }); };
+  s += line(r0, '#8fa6c8', '5 4') + line(r1, '#27d3e8', '');
+  const z1 = E.root(f => 1 - (1 + F_CASC) * E.h2(f / 4), .05, 1), z0 = 4 * E.crossings.general;
+  s += svg('text', { x: X(z0) + 6, y: Y(0) - 6 }, 'perfect correction: 0 at ' + Math.round(z0 * 100) + ' % (QBER 11 %)');
+  s += svg('text', { x: X(.04), y: Y(.5) + 26, class: 't' }, 'with Cascade: 0 at ' + Math.round(z1 * 100) + ' %');
+  s += svg('line', { x1: X(st.f), x2: X(st.f), y1: Y(1), y2: Y(0), stroke: '#ff5c8a', 'stroke-dasharray': '3 3' }) + svg('circle', { cx: X(st.f), cy: Y(r1(st.f)), r: 6, fill: '#ff5c8a', stroke: '#061325', 'stroke-width': 2 });
+  s += svg('text', { x: Math.min(X(st.f) + 9, 400), y: Y(1) + 8, class: 't' }, 'tap ' + Math.round(st.f * 100) + ' % → ' + Math.round(100 * r1(st.f)) + ' % left');
+  $('#nextCurve').innerHTML = s;
+}
+function renderNext() {
+  const run = cur(), q = run && run.est && run.phase >= 3 ? run.est : null;
+  $('#nextEmpty').style.display = q ? 'none' : ''; $('#nextBody').style.display = q ? '' : 'none';
+  if (st.mode === 'p2') drawCurve();
+  if (!q) { if (st.mode === 'p2') { $('#nextBody').style.display = ''; $('#nextKv').innerHTML = ''; $('#nextNote').textContent = ''; $('#labGo').style.display = 'none'; } return; }
+  $('#labGo').style.display = '';
+  const n = q.remA.length, abort = q.verdict === 'abort', fc = forecast(n, q.k, q.qHat), l = abort ? 0 : fc.kl.l, s = run.sum;
+  $('#nextKv').innerHTML = `<span>Key after the sample, n</span><b>${num(n)} bits</b>
+    <span>− heard by Eve during error correction, ≈ ${F_CASC}·n·h(Q̂)</span><b>− ${num(fc.leak)}</b>
+    <span>− what Eve may know from the photons, worst case n·h(Q̂)</span><b>− ${num(fc.kl.eve)}</b>
+    <span>− safety margin</span><b>− ${num(fc.kl.margin)}</b>
+    <span class="tot">${abort ? 'QBER above the limit → abort' : 'Secret key, forecast'}</span><b class="tot${l ? '' : ' zero'}">${num(l)} bits</b>`;
+  const known = Math.round(s.IAE * n);
+  $('#nextNote').innerHTML = (run.atk.kind === 'none' ? 'No Eve in this run' : 'This Eve really learned about <b>' + num(known) + '</b> of these bits (we can count that; Alice and Bob cannot)')
+    + ' — the key is cut for the <i>worst</i> attack that fits the measured QBER, not for the one that happened.'
+    + '<br>Large-block formula. A rigorous finite-size bound (ε = 10⁻¹⁰) certifies <b>' + num(fc.fin.l) + ' bits</b> for this run' + (fc.fin.l ? '.' : ': a block this small cannot be certified — real systems distil 10⁵–10⁶ bits at a time.');
+  const go = $('#labGo'); go.classList.toggle('warn', abort);
+  go.textContent = abort ? 'Aborted — continue anyway to see why ▶' : 'Continue to error correction with this key ▶';
+}
+function toLink() {
+  const run = cur(), q = run && run.est; if (!q) return;
+  const s = run.sum, n = q.remA.length; let hidden = 0; for (let i = 0; i < n; i++) if (q.remA[i] !== q.remB[i]) hidden++;
+  LINK.set({ source: run.mode, label: run.mode === 'p1' ? 'Part 1' : run.mode === 'p2' ? 'Part 2' : 'Breidbart', attack: run.atk, seed: run.seed, N: s.N, nSift: s.n,
+    k: q.k, e: q.e, qHat: q.qHat, ci: q.ci, verdict: q.verdict, n, keyA: q.remA, keyB: q.remB, hidden, IAE: s.IAE, qTrue: s.qber, ec: null });
+  if (window.BB84_TABS) window.BB84_TABS.set('ec');
+}
+function render() { renderControls(); renderRes(); renderEst(); renderInfo(); renderCmp(); renderNext(); }
+
+/* ---------- wiring ---------- */
+$('#labClose').onclick = () => setOpen(false);
+$('#labToggle').onclick = () => setOpen(!document.body.classList.contains('lab-open'));
+$$('[data-bulk]').forEach(b => b.onclick = () => { setOpen(true); syncFromBench(); send(+b.dataset.bulk); });
+$$('#labRun [data-n]').forEach(b => b.onclick = () => send(+b.dataset.n));
+$('#labNgo').onclick = () => { if ($('#labN').value) send(+$('#labN').value); };
+$('#labN').onkeydown = e => { if (e.key === 'Enter') $('#labNgo').click(); };
+$$('#labEve button').forEach(b => b.onclick = () => { st.eve = b.dataset.eve === '1'; if (bench()) bench().setEve(st.eve); render(); });
+$('#labF').oninput = e => { st.f = e.target.value / 100; if (bench()) bench().setTapF(st.f); render(); };
+$('#labFrac').oninput = e => { st.frac = e.target.value / 100; const r = cur(); if (r && r.est) estimate(false); else render(); };
+$('#labEstGo').onclick = () => estimate(true);
+$('#geoR').oninput = e => { st.theta = +e.target.value; render(); };
+$$('#labGeo [data-th]').forEach(b => b.onclick = () => { st.theta = +b.dataset.th; render(); });
+$('#labGo').onclick = toLink;
+document.addEventListener('bb84:attack', () => { if (st.mode !== 'bb') { syncFromBench(); render(); } });
+let p2seen = false;
+document.addEventListener('bb84:tab', e => {
+  const t = e.detail;
+  if (t === 'p1' || t === 'p2' || t === 'bb') setMode(t);
+  if (t === 'p2' && !p2seen) { p2seen = true; setOpen(true); }
+  if (bench()) bench().resize();
+});
+
+/* ---------- start.  URL parameters for demos & tests:
+   ?tab=p2|bb &lab=1000 (open the Lab and send N) &labseed=5 &labfrac=20 &labest=1 (estimate at once, no animation) &theta=22.5 &tapf=30 */
+if (qs.has('theta')) st.theta = Math.max(0, Math.min(45, +qs.get('theta') || 0));
+if (qs.has('labfrac')) st.frac = Math.max(.05, Math.min(.5, (+qs.get('labfrac') || 20) / 100));
+if (qs.has('labseed')) $('#labSeed').value = qs.get('labseed');
+setMode('p1');
+window.addEventListener('DOMContentLoaded', () => setTimeout(async () => {
+  if (!qs.has('lab')) return;
+  if (st.mode !== 'bb') setOpen(true);
+  await send(+qs.get('lab') || 1000);
+  if (qs.get('labest') === '1') estimate(false);
+  if (qs.get('labgo') === '1') toLink();
+}, 0));
+
+window.BB84_LAB = { st, send, estimate, setOpen, setMode, render, toLink, forecast, get run() { return cur(); } };
+})();
+</script>
+<!-- =====================================================================
+     PART 3 (second demo) — Cascade as published (Brassard & Salvail 1993),
+     and the "linked run" card of PART 4.  window.BB84_CS.
+     Lives inside the #pp page of 4-postproc.html: a toggle switches Part 3
+     between the simplified 100-bit demo (unchanged) and this one.
+     The protocol itself is BB84_ENGINE.cascade(); this file only plays back
+     its event list (every event is one step, forwards or backwards).
+     ===================================================================== -->
+<style>
+#ecMode{display:none;align-items:center;gap:8px;flex:none;flex-wrap:wrap}
+#pp[data-st="errors"] #ecMode,#pp[data-st="ec"] #ecMode,#pp[data-st="ecdone"] #ecMode{display:flex}
+#ecMode .lbl{font-size:12px;color:var(--muted)}
+#ecMode .hint{font-size:12px;color:var(--faint);margin-left:6px}
+#csTop,#cs{display:none}
+body.cs-on #pp:not([data-st="pa"]):not([data-st="padone"]) #ppQ,body.cs-on #pp:not([data-st="pa"]):not([data-st="padone"]) #ppCtl,
+body.cs-on #pp:not([data-st="pa"]):not([data-st="padone"]) #ppStage,body.cs-on #pp:not([data-st="pa"]):not([data-st="padone"]) #ppLow{display:none}
+body.cs-on #pp:not([data-st="pa"]):not([data-st="padone"]) #csTop{display:grid}
+body.cs-on #pp:not([data-st="pa"]):not([data-st="padone"]) #cs{display:flex}
+#csTop{grid-column:2/4;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:12px;align-self:stretch}
+#csTop .card{padding:10px 14px;display:flex;flex-direction:column;gap:7px;justify-content:center}
+#csTop h3,#cs h3,#paLink h3{margin:0;font-size:12px;letter-spacing:1.3px;color:var(--muted);font-weight:700;text-transform:uppercase}
+#cs h3 span,#paLink h3 span,#csTop h3 span{color:var(--accent);letter-spacing:0;text-transform:none;font-weight:600;margin-left:8px}
+#csSrc{font-size:13px;line-height:1.45;color:var(--text)} #csSrc small{color:var(--muted)}
+#csOwn .row{flex-wrap:nowrap} #csOwn input[type=range]{accent-color:var(--accent);flex:1}
+#csOwn b{font-family:var(--mono);min-width:40px;text-align:right}
+.cscount{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.cscount div{font-size:11.5px;color:var(--muted);line-height:1.3}
+.cscount b{display:block;font-family:var(--mono);font-size:22px;font-weight:800;color:var(--text);line-height:1.15}
+.cscount b.leak{color:var(--warn)} .cscount b.fix{color:var(--ok)}
+#cs{flex:1;min-height:0;flex-direction:column;gap:10px}
+#csGridCard{padding:10px 14px}
+#csCv{width:100%;display:block;border-radius:8px;background:#0b1f3d;border:1px solid var(--line2);margin-top:8px}
+#csLeg{display:flex;gap:14px;flex-wrap:wrap;font-size:11.5px;color:var(--muted);margin-top:6px}
+#csLeg u{text-decoration:none;display:inline-block;width:11px;height:11px;border-radius:3px;vertical-align:-1px;margin-right:5px}
+#csLow{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:10px}
+#csBar,#plBar{display:flex;height:24px;border-radius:8px;overflow:hidden;border:1px solid var(--line2);background:var(--panel3);margin-top:8px}
+#csBar div,#plBar div{display:grid;place-items:center;font-size:11px;font-weight:800;color:#061325;overflow:hidden;white-space:nowrap;transition:width .15s}
+.sg-leak{background:var(--warn)} .sg-eve{background:var(--eve)} .sg-mar{background:#8fa6c8} .sg-key{background:var(--ok)}
+.csleg2{display:grid;grid-template-columns:auto 1fr auto;gap:3px 8px;font-size:12px;color:var(--muted);margin-top:8px;align-items:center}
+.csleg2 u{text-decoration:none;width:12px;height:12px;border-radius:3px;display:inline-block}
+.csleg2 b{font-family:var(--mono);color:var(--text);text-align:right}
+table.cst{border-collapse:collapse;width:100%;font-size:12.5px;margin-top:6px}
+table.cst th{font-weight:600;color:var(--faint);text-align:right;font-size:11px;padding:2px 8px}
+table.cst td{padding:3px 8px;text-align:right;font-family:var(--mono);font-weight:700;border-top:1px solid var(--line)}
+table.cst tr.cur td{background:var(--accent-dim)} table.cst tr.todo td{color:var(--faint);font-weight:500}
+table.cst th:first-child,table.cst td:first-child{text-align:left}
+#csAct{display:flex;align-items:center;gap:12px;flex:none}
+#csSay{flex:1;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:10px 18px;font-size:14px;line-height:1.45;min-height:44px}
+#csSay b{color:var(--accent2)} #csSay.ok{border-color:var(--ok)} #csSay.bad{border-color:var(--bad)} #csSay.bad b{color:var(--bad)} #csSay.back{border-color:var(--basisX)} #csSay.back b{color:var(--basisX)}
+#csGo{font-size:16px;padding:12px 26px;border-radius:999px;border:2px solid var(--accent);background:rgba(39,211,232,.92);color:#061325;font-weight:800;letter-spacing:.6px;white-space:nowrap}
+#csGo:disabled{background:var(--panel3);border-color:var(--line2);color:var(--muted)}
+/* Part 4: numbers carried over from the earlier parts */
+#paLink{display:none;flex:none;padding:10px 14px}
+#pp[data-st="pa"] #paLink.has,#pp[data-st="padone"] #paLink.has{display:block}
+#paLink .cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px 22px;margin-top:8px}
+.pipe{display:grid;grid-template-columns:170px 1fr 86px;gap:5px 8px;align-items:center;font-size:12.5px;color:var(--muted)}
+.pipe .bar{height:13px;background:var(--panel3);border-radius:0 4px 4px 0;position:relative}
+.pipe .bar i{position:absolute;left:0;top:0;bottom:0;border-radius:0 4px 4px 0;background:var(--accent)}
+.pipe .bar i.g{background:var(--ok)} .pipe .bar i.s{background:#5aa9ff}
+.pipe b{font-family:var(--mono);color:var(--text);text-align:right}
+#plKey{font-family:var(--mono);font-size:12px;letter-spacing:1px;word-break:break-all;color:var(--ok);background:var(--panel3);border:1px solid var(--line2);border-radius:8px;padding:6px 10px;margin-top:8px;max-height:54px;overflow:hidden;line-height:1.45}
+#plKey.zero{color:var(--bad)}
+#paLink .ppnote b{color:var(--text)}
+@media (max-width:1150px){ #csTop{grid-column:1/-1;grid-template-columns:1fr} #csLow{grid-template-columns:1fr} #paLink .cols{grid-template-columns:1fr} }
+</style>
+
+<div id="ecMode">
+  <span class="lbl">Demo</span>
+  <button class="btn sm on" data-ecmode="simple" title="The original illustration: 100 bits, errors placed at most one per block, key length from a formula">Simplified · 100 bits</button>
+  <button class="btn sm" data-ecmode="cascade" title="The Cascade protocol as published (Brassard &amp; Salvail 1993), on a real key, with every announced parity counted">Cascade · the real protocol</button>
+  <span class="hint" id="ecHint"></span>
+</div>
+
+<div id="csTop">
+  <div class="card">
+    <h3>Key to correct <span id="csSrcTag"></span></h3>
+    <div id="csSrc"></div>
+    <div id="csOwn">
+      <div class="row"><span style="font-size:12px;color:var(--muted)">Length</span>
+        <select id="csN"><option value="200">200 bits</option><option value="400" selected>400 bits</option><option value="2000">2 000 bits</option><option value="20000">20 000 bits</option></select>
+        <span style="font-size:12px;color:var(--muted)">QBER</span><input type="range" id="csQ" min="0" max="15" step="0.5" value="5"><b id="csQv">5 %</b>
+        <button class="btn sm" id="csNew" title="Draw a fresh random key with fresh random errors">↻ New key</button></div>
+    </div>
+    <div class="row" style="flex-wrap:nowrap">
+      <button class="btn sm" id="csBack" title="Back to the start">⏮</button>
+      <button class="btn sm" id="csPrev" title="One step back (←)">◀ Step</button>
+      <button class="btn sm" id="csAuto" title="Auto-play on / off (Space)">▶ Auto</button>
+      <button class="btn sm" id="csNext" title="One step forward (→)">Step ▶</button>
+      <button class="btn sm" id="csEnd" title="Jump to the end">⏭</button>
+      <select id="csSpeed" title="Auto-play speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="3">3×</option><option value="10">10×</option></select>
+      <span id="csStepN" style="font-size:12px;color:var(--muted);font-family:var(--mono);margin-left:auto;white-space:nowrap"></span>
+    </div>
+  </div>
+  <div class="card">
+    <div class="cscount">
+      <div><b class="leak" id="csLeak">0</b>parities announced<br>= bits leaked to Eve</div>
+      <div><b class="fix" id="csFix">0</b>errors corrected<br><span id="csFixOf"></span></div>
+      <div><b id="csEff">–</b>× the theoretical minimum n·h(Q)<br>(efficiency)</div>
+    </div>
+  </div>
+</div>
+
+<div id="cs">
+  <div class="card" id="csGridCard">
+    <h3>Bob's key <span id="csPassTag"></span></h3>
+    <canvas id="csCv" width="1400" height="300"></canvas>
+    <div id="csLeg">
+      <span><u style="background:#2c6fb0"></u>0</span><span><u style="background:#b3564c"></u>1</span>
+      <span><u style="background:var(--bad)"></u>wrong bit (only we can see)</span><span><u style="background:var(--ok)"></u>corrected</span>
+      <span><u style="background:transparent;border:2px solid #fff"></u>block being checked</span><span><u style="background:var(--basisX)"></u>half whose parity is announced</span>
+    </div>
+  </div>
+  <div id="csLow">
+    <div class="card">
+      <h3>Secret bits still available <span id="csAvail"></span></h3>
+      <div id="csBar"><div class="sg-leak"></div><div class="sg-eve"></div><div class="sg-mar"></div><div class="sg-key"></div></div>
+      <div class="csleg2">
+        <u class="sg-leak"></u><span>Announced parities — Eve heard every one</span><b id="csL1"></b>
+        <u class="sg-eve"></u><span>What Eve may know from the photons, n·h(Q̂)</span><b id="csL2"></b>
+        <u class="sg-mar"></u><span>Safety margin</span><b id="csL3"></b>
+        <u class="sg-key"></u><span>Left for the secret key</span><b id="csL4"></b>
+      </div>
+      <p class="ppnote">The key itself keeps its length here: <b style="color:var(--text)">Cascade discards nothing</b>. Each parity is one bit of information about the key in Eve's hands, so the amount that can stay secret shrinks by one — the cut is made in Part 4. (The older 1992 protocol of Bennett et al. instead threw away one bit of the block after each parity; the count comes out the same.)</p>
+    </div>
+    <div class="card">
+      <h3>Passes</h3>
+      <table class="cst" id="csTbl"></table>
+      <p class="ppnote">Pass 1 uses blocks of about 0.73/Q̂ bits; every later pass shuffles the key and doubles the block size. Two errors in one block cancel in the parity and stay hidden — a later pass separates them, and fixing one then exposes the other in the earlier block (<b style="color:var(--basisX)">back-tracking</b>, the “cascade”). Nothing is rigged here, unlike the simplified demo.</p>
+    </div>
+  </div>
+  <div id="csAct"><div id="csSay"></div><button id="csGo">START CASCADE ▶</button></div>
+</div>
+
+<div class="card" id="paLink">
+  <h3>Your run, carried through <span id="plTag"></span></h3>
+  <div class="cols">
+    <div>
+      <div class="pipe" id="plPipe"></div>
+    </div>
+    <div>
+      <div id="plBar"><div class="sg-leak"></div><div class="sg-eve"></div><div class="sg-mar"></div><div class="sg-key"></div></div>
+      <div class="csleg2" id="plLeg"></div>
+    </div>
+  </div>
+  <div id="plKey"></div>
+  <p class="ppnote" id="plNote"></p>
+</div>
+
+<script>
+(() => {
+'use strict';
+const $ = s => document.querySelector(s), $$ = s => document.querySelectorAll(s);
+const E = window.BB84_ENGINE, LINK = window.BB84_LINK, qs = new URLSearchParams(location.search);
+const pp = $('#pp'), num = n => Math.round(n).toLocaleString('en-US').replace(/,/g, ' '), pct = (x, d = 1) => (100 * x).toFixed(d) + ' %';
+/* move the pieces into the Part 3 / Part 4 page */
+$('#ppTop').append($('#csTop'));
+pp.insertBefore($('#ecMode'), $('#ppStage')); pp.insertBefore($('#paLink'), $('#ppStage')); pp.insertBefore($('#cs'), $('#ppLow'));
+
+const C = {
+  mode: 'simple', linked: false, A: null, B: null, q: .05, qTrue: 0, n: 0, seed: 1,
+  res: null, ev: [], i: 0,            // i = number of events applied
+  work: null, fixedAt: null, done: null, auto: false, speed: 1, acc: 0, last: 0,
+};
+function setMode(m) {
+  C.mode = m; document.body.classList.toggle('cs-on', m === 'cascade');
+  $$('#ecMode [data-ecmode]').forEach(b => b.classList.toggle('on', b.dataset.ecmode === m));
+  $('#ecHint').textContent = m === 'cascade' ? 'Every parity is counted; nothing is rigged.' : 'Illustration only: at most one error per block, key length from a formula.';
+  if (m === 'cascade' && !C.res) load();
+  if (m === 'cascade') draw();
+}
+/* ---------- the key: from the link, or a demo key of its own ---------- */
+function load() {
+  const d = LINK.data;
+  C.linked = !!(d && d.keyA && d.n > 0);
+  if (C.linked) { C.A = d.keyA; C.B = d.keyB; C.q = d.qHat; C.seed = (d.seed ^ 0x51ED27) >>> 0 || 1; }
+  else {
+    const n = +$('#csN').value, Q = +$('#csQ').value / 100;
+    C.seed = qs.has('seed') ? (((parseInt(qs.get('seed'), 10) || 1) * 7919 + n) >>> 0) : E.randomSeed();
+    const r = E.rng(C.seed); C.A = new Uint8Array(n); C.B = new Uint8Array(n);
+    for (let i = 0; i < n; i++) { C.A[i] = r.bit(); C.B[i] = C.A[i] ^ (r.f() < Q ? 1 : 0); }
+    C.q = Q;
+  }
+  C.n = C.A.length;
+  C.res = E.cascade(C.A, C.B, { q: C.q, seed: C.seed });
+  C.ev = C.res.events; C.qTrue = C.res.errors0 / C.n;
+  C.fixedAt = new Uint32Array(C.ev.length + 1); C.leakAt = new Uint32Array(C.ev.length + 1);
+  for (let i = 0, f = 0; i < C.ev.length; i++) { if (C.ev[i].t === 'fix') f++; C.fixedAt[i + 1] = f; C.leakAt[i + 1] = C.ev[i].leak; }
+  C.work = Uint8Array.from(C.B); C.done = new Uint8Array(C.n); C.i = 0; setAuto(false);
+  $('#csOwn').style.display = C.linked ? 'none' : '';
+  $('#csSrcTag').textContent = C.linked ? 'from ' + d.label : 'demo key';
+  $('#csSrc').innerHTML = C.linked
+    ? `<b>${num(C.n)} bits</b> left after the QBER sample of your ${d.label} run (${num(d.N)} photons). Estimated QBER <b>${pct(d.qHat, 2)}</b> <small>(95 %: ${pct(d.ci[0])} – ${pct(d.ci[1])})</small>${d.verdict === 'abort' ? ' — <b style="color:var(--bad)">above the limit: a real system would have stopped</b>' : ''}. <button class="btn sm" id="csUnlink" style="margin-left:6px">use a demo key instead</button>`
+    : `A random <b>${num(C.n)}-bit</b> key; each of Bob's bits is wrong with the probability set below. <small>Or send photons in Part 1 or 2 and continue from there with that key.</small>`;
+  const u = $('#csUnlink'); if (u) u.onclick = () => { LINK.clear(); };
+  draw();
+}
+/* ---------- playback ---------- */
+function apply(k) {                    // move to "k events applied"
+  k = Math.max(0, Math.min(C.ev.length, k));
+  while (C.i < k) { const e = C.ev[C.i++]; if (e.t === 'fix') { C.work[e.pos] ^= 1; C.done[e.pos] = 1; } }
+  while (C.i > k) { const e = C.ev[--C.i]; if (e.t === 'fix') { C.work[e.pos] ^= 1; C.done[e.pos] = 0; } }
+}
+function setAuto(a) { C.auto = a; const b = $('#csAuto'); b.textContent = a ? '⏸ Auto' : '▶ Auto'; b.classList.toggle('on', a); C.last = 0; if (a) requestAnimationFrame(tick); refreshGo(); }
+function tick(now) {
+  if (!C.auto || !document.body.classList.contains('cs-on') || !document.body.classList.contains('pp-on')) { C.auto = false; setAuto(false); return; }
+  if (!C.last) C.last = now;
+  const dt = Math.min(.1, (now - C.last) / 1000); C.last = now;
+  const rate = Math.max(1.4, C.ev.length / 28) * C.speed;       // events per second: a whole run takes about half a minute at 1×
+  C.acc += dt * rate;
+  if (C.acc >= 1) { const k = Math.floor(C.acc); C.acc -= k; apply(C.i + k); draw(); }
+  if (C.i >= C.ev.length) { setAuto(false); return; }
+  requestAnimationFrame(tick);
+}
+const step = d => { setAuto(false); apply(C.i + d); draw(); };
+function refreshGo() {
+  const go = $('#csGo'), end = C.res && C.i >= C.ev.length;
+  go.textContent = end ? 'PRIVACY AMPLIFICATION ▶' : C.auto ? 'Correcting…' : C.i ? 'CONTINUE ▶' : 'START CASCADE ▶'; go.disabled = C.auto && !end;
+}
+/* ---------- drawing ---------- */
+const cv = $('#csCv'), g = cv.getContext('2d');
+function draw() {
+  if (!C.res) return;
+  const n = C.n, e = C.i ? C.ev[C.i - 1] : null, end = C.i >= C.ev.length;
+  let p = 0; for (let k = C.i - 1; k >= 0; k--) { p = C.ev[k].p === undefined ? 0 : C.ev[k].p; break; }
+  if (e && e.t === 'end') p = C.res.passes.length - 1;
+  const P = C.res.passes[p], perm = P.perm, W = 1400;
+  // cell size: fit the key into the canvas width and at most ~300 px of height
+  let cell = 22; while (cell > 2 && Math.ceil(n / Math.floor(W / cell)) * cell > 300) cell--;
+  const cols = Math.floor(W / cell), rows = Math.ceil(n / cols), H = Math.max(40, rows * cell);
+  if (cv.height !== H) cv.height = H;
+  g.fillStyle = '#0b1f3d'; g.fillRect(0, 0, W, H);
+  const gap = cell > 5 ? 1 : 0;
+  let blo = -1, bhi = -1, slo = -1, shi = -1, pos = -1;
+  if (e && (e.t === 'par' || e.t === 'bis' || e.t === 'fix')) { blo = e.b * P.k; bhi = Math.min(n, blo + P.k); }
+  if (e && e.t === 'bis') { slo = e.lo; shi = e.mid; }
+  if (e && e.t === 'fix') pos = e.pos;
+  const focus = blo >= 0;
+  for (let i = 0; i < n; i++) {
+    const j = perm[i], x = (i % cols) * cell, y = Math.floor(i / cols) * cell, bad = C.work[j] !== C.A[j], inb = i >= blo && i < bhi;
+    g.globalAlpha = focus && !inb ? .38 : 1;
+    g.fillStyle = bad ? '#ff4d6d' : C.done[j] ? '#3ddc97' : C.work[j] ? '#b3564c' : '#2c6fb0';
+    g.fillRect(x, y, cell - gap, cell - gap);
+    if (i >= slo && i < shi) { g.globalAlpha = 1; g.fillStyle = '#ffd166'; g.fillRect(x, y + cell - gap - Math.max(2, cell * .22), cell - gap, Math.max(2, cell * .22)); }
+    if (j === pos) { g.globalAlpha = 1; g.strokeStyle = '#fff'; g.lineWidth = Math.max(2, cell * .18); g.strokeRect(x + 1, y + 1, cell - gap - 2, cell - gap - 2); }
+  }
+  g.globalAlpha = 1;
+  if (focus) {                         // outline the block (it may wrap over several rows)
+    g.strokeStyle = '#fff'; g.lineWidth = cell > 6 ? 2 : 1;
+    for (let r = Math.floor(blo / cols); r <= Math.floor((bhi - 1) / cols); r++) {
+      const a = Math.max(blo, r * cols), b = Math.min(bhi, (r + 1) * cols);
+      g.strokeRect((a % cols) * cell - .5, r * cell - .5, (b - a) * cell - gap + 1, cell - gap + 1);
+    }
+  }
+  if (cell >= 14) { g.font = 'bold ' + Math.round(cell * .6) + 'px Consolas,monospace'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillStyle = 'rgba(6,19,37,.85)';
+    for (let i = 0; i < n; i++) g.fillText(C.work[perm[i]], (i % cols) * cell + (cell - gap) / 2, Math.floor(i / cols) * cell + (cell - gap) / 2 + 1); }
+
+  /* counters */
+  const leak = C.leakAt[C.i], fixed = C.fixedAt[C.i];
+  $('#csLeak').textContent = num(leak); $('#csFix').textContent = num(fixed);
+  $('#csFixOf').textContent = 'of ' + num(C.res.errors0) + ' wrong bits';
+  $('#csEff').textContent = end && C.res.efficiency ? C.res.efficiency.toFixed(2) : end ? '–' : '…';      // only meaningful once the run is complete
+  $('#csStepN').textContent = 'step ' + num(C.i) + ' / ' + num(C.ev.length);
+  $('#csPassTag').textContent = 'pass ' + (p + 1) + (p ? ' — shuffled order, blocks of ' + P.k + ' bits' : ' — original order, blocks of ' + P.k + ' bits') + ' · ' + num(n) + ' bits';
+  /* what is left for the secret key */
+  const kl = E.keyLength({ n, q: C.q, leak }), eve = Math.min(n, Math.round(kl.eve)), mar = Math.round(kl.margin), key = Math.max(0, n - leak - eve - mar);
+  const bar = $('#csBar').children, tot = Math.max(n, leak + eve + mar);
+  [leak, eve, mar, key].forEach((v, k) => { bar[k].style.width = 100 * v / tot + '%'; bar[k].textContent = v / tot > .09 ? num(v) : ''; });
+  $('#csL1').textContent = num(leak) + ' bits'; $('#csL2').textContent = num(eve) + ' bits'; $('#csL3').textContent = num(mar) + ' bits'; $('#csL4').textContent = num(key) + ' bits';
+  $('#csAvail').textContent = num(key) + ' of ' + num(n);
+  /* pass table */
+  let h = '<tr><th>pass</th><th>block size</th><th>blocks</th><th>parities</th><th>errors fixed</th><th>leaked so far</th></tr>';
+  const cnt = C.res.perPass.map(() => ({ par: 0, fix: 0 })); let pc = 0, leakSeen = 0; const leakBy = [];
+  for (let k = 0; k < C.i; k++) { const x = C.ev[k]; if (x.t === 'pass') pc = x.p; else if (x.t === 'par' || x.t === 'bis') cnt[pc].par++; else if (x.t === 'fix') cnt[pc].fix++; if (x.leak !== undefined) leakSeen = x.leak; leakBy[pc] = leakSeen; }
+  C.res.perPass.forEach((pp_, k) => { const st = k < pc || end ? '' : k === pc && C.i ? 'cur' : 'todo';
+    h += '<tr class="' + st + '"><td>' + pp_.pass + (k ? ' · shuffled' : '') + '</td><td>' + pp_.k + '</td><td>' + num(pp_.blocks) + '</td><td>' + (st === 'todo' ? '–' : num(cnt[k].par)) + '</td><td>' + (st === 'todo' ? '–' : num(cnt[k].fix)) + '</td><td>' + (st === 'todo' ? '–' : num(leakBy[k] || 0)) + '</td></tr>'; });
+  $('#csTbl').innerHTML = h;
+  say(e, P, end); refreshGo();
+  $('#csPrev').disabled = $('#csBack').disabled = C.i === 0; $('#csNext').disabled = $('#csEnd').disabled = end;
+}
+function say(e, P, end) {
+  const el = $('#csSay'); let t, cls = '';
+  const rng = (lo, hi) => hi - lo === 1 ? 'position ' + (lo + 1) : 'positions ' + (lo + 1) + '–' + hi;
+  if (!e) t = 'Alice and Bob hold <b>' + num(C.n) + ' bits</b>; about ' + pct(C.q, 1) + ' of Bob\'s are wrong, but he does not know which. They will compare <b>parities</b> of blocks over the public channel — and count every parity as one bit given away to Eve.';
+  else if (e.t === 'pass') t = '<b>Pass ' + (e.p + 1) + '</b> — ' + (e.p ? 'the key is <b>shuffled</b> (publicly agreed order) and cut into ' : 'the key is cut into ') + '<b>' + num(e.nb) + ' blocks of ' + e.k + ' bits</b>' + (e.p ? ', twice as large as before.' : ' (about 0.73 / QBER, so that a block rarely holds more than one error).');
+  else if (e.t === 'par') { t = 'Pass ' + (e.p + 1) + ' · block ' + (e.b + 1) + ': Alice announces its parity — ' + (e.ok ? 'it <b>agrees</b> with Bob\'s. No error here, or an even number hiding.' : 'it <b>differs</b> from Bob\'s: an odd number of errors inside. Halve the block to find one.'); cls = e.ok ? 'ok' : 'bad'; }
+  else if (e.t === 'bis') { t = (e.back ? '<b>Back-tracking</b> into pass ' + (e.p + 1) + ', block ' + (e.b + 1) + ' · ' : '') + 'Parity of the gold half (' + rng(e.lo, e.mid) + ') ' + (e.ok ? '<b>agrees</b> → the error is in the other half.' : '<b>differs</b> → the error is in this half.') + ' One more bit leaked.'; cls = e.back ? 'back' : 'bad'; }
+  else if (e.t === 'fix') { t = (e.back ? '<b>Back-tracking pays off</b>: a second error that was hiding in pass ' + (e.p + 1) + ', block ' + (e.b + 1) + ' is found. ' : 'Found it. ') + 'Bob flips <b>bit ' + (e.pos + 1) + '</b> — ' + num(e.fixed) + ' corrected so far.'; cls = e.back ? 'back' : 'ok'; }
+  else { const r = C.res;
+    t = '<b>Cascade is done.</b> ' + num(r.fixed) + ' of ' + num(r.errors0) + ' errors corrected' + (r.residual ? ', <b style="color:var(--bad)">' + r.residual + ' still hiding</b> (real systems catch this with a final hash check and run again)' : ' — the keys are identical') + '. It cost <b>' + num(r.leak) + ' announced parities</b>' + (r.efficiency ? ', ' + r.efficiency.toFixed(2) + '× the theoretical minimum' : '') + '. The key still has ' + num(C.n) + ' bits — privacy amplification now removes what Eve may know.'; cls = 'ok'; }
+  el.innerHTML = t; el.className = cls;
+}
+/* ---------- hand over to Part 4 ---------- */
+function toPA() {
+  const r = C.res, d = C.linked ? LINK.data : { source: 'cs', label: 'the Cascade demo key', N: null, nSift: null, k: null, e: null, qHat: C.q, ci: null, verdict: C.q >= E.THRESHOLD ? 'abort' : 'proceed', n: C.n, keyA: C.A, keyB: C.B, IAE: null, qTrue: C.qTrue, attack: null, seed: C.seed };
+  LINK.set(Object.assign({}, d, { ec: { leak: r.leak, fixed: r.fixed, residual: r.residual, errors0: r.errors0, efficiency: r.efficiency, key: r.key } }));
+  if (window.BB84_TABS) window.BB84_TABS.set('pa');
+}
+/* ---------- Part 4: the linked card ---------- */
+function renderLink() {
+  const d = LINK.data, card = $('#paLink'), has = !!(d && d.ec); card.classList.toggle('has', has); if (!has) return;
+  const n = d.n, ec = d.ec, abort = d.verdict === 'abort', kl = E.keyLength({ n, q: d.qHat, leak: ec.leak }), l = abort ? 0 : kl.l;
+  const fin = E.keyLengthFinite({ n, k: d.k || 1, q: d.qHat, leak: ec.leak });
+  $('#plTag').textContent = 'from ' + d.label + (d.N ? ' · ' + num(d.N) + ' photons' : '');
+  const base = d.N || n, row = (name, v, cls) => '<span>' + name + '</span><div class="bar"><i class="' + cls + '" style="width:' + (100 * v / base).toFixed(2) + '%"></i></div><b>' + num(v) + '</b>';
+  $('#plPipe').innerHTML = (d.N ? row('Photons sent (raw)', d.N, '') + row('Sifted key', d.nSift, 's') + row('After the QBER sample', n, 's') : row('Key', n, 's'))
+    + row('After error correction', n, 's') + row('After privacy amplification', l, 'g');
+  const eve = Math.min(n, Math.round(kl.eve)), mar = Math.round(kl.margin), bar = $('#plBar').children, tot = Math.max(n, ec.leak + eve + mar), key = Math.max(0, n - ec.leak - eve - mar);
+  [ec.leak, eve, mar, key].forEach((v, k) => { bar[k].style.width = 100 * v / tot + '%'; bar[k].textContent = v / tot > .09 ? num(v) : ''; });
+  $('#plLeg').innerHTML = `<u class="sg-leak"></u><span>Parities counted in error correction (leak<sub>EC</sub>)</span><b>− ${num(ec.leak)}</b>
+    <u class="sg-eve"></u><span>Eve's worst-case knowledge from the photons, n·h(${pct(d.qHat, 1)})</span><b>− ${num(eve)}</b>
+    <u class="sg-mar"></u><span>Safety margin</span><b>− ${num(mar)}</b>
+    <u class="sg-key"></u><span>${abort ? 'QBER above the 11 % limit → aborted' : 'Final secret key'}</span><b>${num(l)} bits</b>`;
+  const kEl = $('#plKey'); kEl.classList.toggle('zero', !l);
+  let same = true;
+  if (l) {
+    const seed = E.toeplitzSeed(n, l, E.rng((d.seed ^ 0x7F4A7C15) >>> 0 || 1)), kb = E.toeplitz(ec.key, seed, l), ka = E.toeplitz(d.keyA, seed, l);
+    same = kb.every((v, i) => v === ka[i]);
+    kEl.textContent = Array.from(kb.subarray(0, 256)).join('') + (l > 256 ? ' … (' + num(l) + ' bits)' : '');
+  } else kEl.textContent = abort ? '— no secret key: the estimated QBER is above the limit, the block is discarded —' : '— no secret key: everything Alice and Bob hold could be known to Eve —';
+  const real = d.IAE === null || d.IAE === undefined ? '' : ' In this run Eve really learned about <b>' + num(d.IAE * n) + '</b> bits from the photons (visible to us only); the cut assumes the worst attack compatible with the QBER.';
+  $('#plNote').innerHTML = 'Final key = a <b>Toeplitz hash</b> of the ' + num(n) + ' corrected bits down to ' + num(l) + ' bits — the same mixing as in the 100-bit illustration below, at full size.'
+    + (l ? (same ? ' Alice and Bob computed it separately and got the <b>same</b> key.' : ' <b style="color:var(--bad)">Alice\'s and Bob\'s results differ</b>: ' + ec.residual + ' error(s) survived Cascade, and hashing spreads one wrong bit over the whole key — which is why real systems verify the corrected key first.') : '')
+    + real + '<br>Large-block formula. A rigorous finite-size bound (ε = 10⁻¹⁰) certifies <b>' + num(fin.l) + ' bits</b>' + (fin.l ? '.' : ' for a block of this size; real systems distil 10⁵–10⁶ bits at a time.')
+    + ' The illustration below runs at the same QBER, scaled to 100 bits with its own simplified formula.';
+  const qi = Math.min(15, Math.round(d.qHat * 100));                 // the 100-bit illustration follows the measured QBER
+  if (window.BB84_PP && window.BB84_PP.S.e !== qi) window.BB84_PP.setQ(qi);
+}
+/* ---------- wiring ---------- */
+$$('#ecMode [data-ecmode]').forEach(b => b.onclick = () => { setMode(b.dataset.ecmode); b.blur(); });
+$('#csQ').oninput = e => { $('#csQv').textContent = e.target.value + ' %'; load(); };
+$('#csN').onchange = load; $('#csNew').onclick = load;
+$('#csBack').onclick = () => step(-C.i); $('#csPrev').onclick = () => step(-1); $('#csNext').onclick = () => step(1); $('#csEnd').onclick = () => step(C.ev.length);
+$('#csAuto').onclick = () => setAuto(!C.auto);
+$('#csSpeed').onchange = e => { C.speed = +e.target.value; };
+$('#csGo').onclick = () => { if (C.i >= C.ev.length) toPA(); else setAuto(true); };
+window.addEventListener('keydown', e => {
+  if (!document.body.classList.contains('pp-on') || !document.body.classList.contains('cs-on') || pp.dataset.st === 'pa' || pp.dataset.st === 'padone') return;
+  const tag = e.target.tagName; if (tag === 'INPUT' || tag === 'SELECT' || tag === 'BUTTON') return;
+  e.stopImmediatePropagation();
+  if (e.key === ' ') { e.preventDefault(); setAuto(!C.auto); }
+  if (e.key === 'ArrowRight') { e.preventDefault(); step(1); }
+  if (e.key === 'ArrowLeft') { e.preventDefault(); step(-1); }
+  if (e.key === 'Enter' && !$('#csGo').disabled) $('#csGo').click();
+}, true);
+LINK.on(d => {
+  if (!d || !d.ec) { C.res = null; if (d || C.mode === 'cascade') { setMode('cascade'); } }   // a new run arrived (or the link was dropped): Cascade starts over on it
+  renderLink();
+});
+document.addEventListener('bb84:tab', e => { if (e.detail === 'ec' && C.mode === 'cascade') draw(); if (e.detail === 'pa') renderLink(); });
+
+/* URL parameters for demos & tests: ?tab=ec&ecmode=cascade &csq=5 &csn=400 &csstep=n|end &seed=3 */
+if (qs.has('csq')) { $('#csQ').value = qs.get('csq'); $('#csQv').textContent = $('#csQ').value + ' %'; }
+if (qs.has('csn')) $('#csN').value = qs.get('csn');
+setMode('simple');
+window.addEventListener('DOMContentLoaded', () => setTimeout(() => {
+  if (qs.get('ecmode') === 'cascade') setMode('cascade');
+  if (qs.has('csstep') && C.res) { apply(qs.get('csstep') === 'end' ? C.ev.length : +qs.get('csstep') || 0); draw(); if (qs.get('csgo') === '1') toPA(); }
+}, 0));
+
+window.BB84_CS = { C, setMode, load, apply, draw, step, setAuto, toPA, renderLink };
 })();
 </script>
 
